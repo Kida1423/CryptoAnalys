@@ -6,6 +6,7 @@ import profileImage from './assets/site-profile.png'
 
 type MarketMode = 'live' | 'otc'
 type Direction = 'CALL' | 'PUT' | 'NO TRADE'
+type StageLean = 'CALL' | 'PUT' | 'NEUTRAL'
 type SourceKind = 'LIVE DATA' | 'DEMO/SYNTHETIC'
 type StageStatus = 'pass' | 'soft' | 'fail'
 
@@ -27,6 +28,7 @@ type Candle = {
 type StageResult = {
   name: string
   status: StageStatus
+  lean: StageLean
   bias: number
   detail: string
 }
@@ -61,9 +63,13 @@ const LIVE_INSTRUMENTS: Instrument[] = [
   { label: 'SOL/USDT', symbol: 'SOLUSDT' },
   { label: 'XRP/USDT', symbol: 'XRPUSDT' },
   { label: 'BNB/USDT', symbol: 'BNBUSDT' },
+  { label: 'Gold (PAXG/USDT)', symbol: 'PAXGUSDT' },
+  { label: 'Euro (EUR/USDT)', symbol: 'EURUSDT' },
+  { label: 'US Dollar Proxy (USDC/USDT)', symbol: 'USDCUSDT' },
 ]
 
 const OTC_INSTRUMENTS: Instrument[] = [
+  { label: 'Gold OTC', symbol: 'XAUUSD_OTC' },
   { label: 'EUR/USD OTC', symbol: 'EURUSD_OTC' },
   { label: 'GBP/USD OTC', symbol: 'GBPUSD_OTC' },
   { label: 'USD/JPY OTC', symbol: 'USDJPY_OTC' },
@@ -126,6 +132,13 @@ const stageStatusFromBias = (bias: number, hardThreshold = 0.22): StageStatus =>
     return 'soft'
   }
   return 'fail'
+}
+
+const stageLeanFromBias = (bias: number, neutralThreshold = 0.08): StageLean => {
+  if (Math.abs(bias) < neutralThreshold) {
+    return 'NEUTRAL'
+  }
+  return bias > 0 ? 'CALL' : 'PUT'
 }
 
 const computeAnalysis = (candles: Candle[], expiry: string): StageResult[] => {
@@ -220,48 +233,56 @@ const computeAnalysis = (candles: Candle[], expiry: string): StageResult[] => {
     {
       name: STAGE_NAMES[0],
       status: stageStatusFromBias(waveletBias),
+      lean: stageLeanFromBias(waveletBias),
       bias: waveletBias,
       detail: `multiscale slope ${waveletBias > 0 ? 'up' : 'down'} (${(waveletBias * 100).toFixed(0)})`,
     },
     {
       name: STAGE_NAMES[1],
       status: stageStatusFromBias(madBias),
+      lean: mad < 0.0016 ? stageLeanFromBias(madBias, 0.16) : 'NEUTRAL',
       bias: madBias,
       detail: `noise ${mad < 0.0016 ? 'contained' : 'elevated'} (MAD ${(mad * 100).toFixed(2)}%)`,
     },
     {
       name: STAGE_NAMES[2],
       status: stageStatusFromBias(kalmanBias),
+      lean: stageLeanFromBias(kalmanBias),
       bias: kalmanBias,
       detail: `filtered trend ${kalmanBias > 0 ? 'above' : 'below'} baseline`,
     },
     {
       name: STAGE_NAMES[3],
       status: stageStatusFromBias(pacfBias),
+      lean: stageLeanFromBias(pacfBias),
       bias: pacfBias,
       detail: `return structure lag mix ${pacfBias > 0 ? 'supports upside' : 'leans downside'}`,
     },
     {
       name: STAGE_NAMES[4],
       status: stageStatusFromBias(ewmaBias),
+      lean: ewmaVol < 0.0025 ? stageLeanFromBias(ewmaBias, 0.12) : 'NEUTRAL',
       bias: ewmaBias,
       detail: `EWMA vol ${(ewmaVol * 100).toFixed(2)}% ${ewmaVol < 0.0025 ? 'tradable' : 'hot'}`,
     },
     {
       name: STAGE_NAMES[5],
       status: stageStatusFromBias(garchBias),
+      lean: garchVol < 0.0032 ? stageLeanFromBias(garchBias, 0.12) : 'NEUTRAL',
       bias: garchBias,
       detail: `conditional vol ${(garchVol * 100).toFixed(2)}% ${garchVol < 0.0032 ? 'within gate' : 'risk gate'}`,
     },
     {
       name: STAGE_NAMES[6],
       status: cusumBias < 0 ? 'fail' : stageStatusFromBias(cusumBias, 0.16),
+      lean: cusumBias < 0 ? 'NEUTRAL' : stageLeanFromBias(cusumBias, 0.16),
       bias: cusumBias,
       detail: cusumBias < 0 ? 'regime break warning; veto pressure active' : 'no recent break strong enough to veto',
     },
     {
       name: STAGE_NAMES[7],
       status: stageStatusFromBias(mtfBias),
+      lean: stageLeanFromBias(mtfBias),
       bias: mtfBias,
       detail: `higher timeframe ${mtfBias > 0 ? 'confirms' : 'disagrees with'} current move`,
     },
@@ -273,7 +294,10 @@ const makeSyntheticCandles = (symbol: string, count: number) => {
   const minutes = 60_000
   const seed = symbol.split('').reduce((sum, char) => sum + char.charCodeAt(0), 0)
   const base =
+    symbol.includes('XAU') ? 2650 :
     symbol.includes('JPY') ? 149 :
+    symbol.includes('USDC') ? 1 :
+    symbol.includes('PAXG') ? 2650 :
     symbol.includes('AUD') ? 0.91 :
     symbol.includes('EUR') ? 1.08 :
     symbol.includes('GBP') ? 1.27 :
@@ -566,6 +590,7 @@ function App() {
           {(signal?.stages ?? STAGE_NAMES.map((name) => ({
             name,
             status: 'soft' as StageStatus,
+            lean: 'NEUTRAL' as StageLean,
             bias: 0,
             detail: 'waiting for calculation',
           }))).map((stage, idx) => (
@@ -574,9 +599,18 @@ function App() {
                 <span>{idx + 1}. {stage.name}</span>
                 <small>{stage.detail}</small>
               </div>
-              <span className={stage.status}>
-                {stage.status}
-              </span>
+              <div className="stageTags">
+                <span className={`tag ${stage.status}`}>
+                  {stage.status}
+                </span>
+                <span
+                  className={`tag ${
+                    stage.lean === 'CALL' ? 'call' : stage.lean === 'PUT' ? 'put' : 'neutral'
+                  }`}
+                >
+                  {stage.lean}
+                </span>
+              </div>
             </li>
           ))}
         </ul>

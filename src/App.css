@@ -163,6 +163,28 @@ button:disabled {
   color: #8ca3bf;
 }
 
+.stageTags {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 74px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
 .pass {
   color: #3ed3a3;
 }
@@ -200,5 +222,9 @@ button:disabled {
   .gallery,
   .history li {
     grid-template-columns: 1fr;
+  }
+
+  .stageTags {
+    justify-content: flex-start;
   }
 }
