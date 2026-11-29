@@ -39,6 +39,18 @@ type StageResult = {
   detail: string
 }
 
+type EntryFilters = {
+  atr: number
+  volBandOk: boolean
+  spikeOk: boolean
+  slopeOk: boolean
+  chopOk: boolean
+  mtfHardOk: boolean
+  microTrend: number
+  higherTrend: number
+  summary: string
+}
+
 type SignalResult = {
   direction: Direction
   agreement: number
@@ -52,6 +64,7 @@ type SignalResult = {
   latestPrice: string
   changeLabel: string
   candleCount: number
+  filterSummary: string
   stages: StageResult[]
   createdAt: number
   expiryMinutes: number
@@ -162,6 +175,88 @@ const makeAggregated = (candles: Candle[], bucket: number) => {
   return aggregated
 }
 
+
+const trueRanges = (candles: Candle[]) =>
+  candles.slice(1).map((candle, index) => {
+    const previousClose = candles[index].close
+    return Math.max(
+      candle.high - candle.low,
+      Math.abs(candle.high - previousClose),
+      Math.abs(candle.low - previousClose),
+    )
+  })
+
+const computeAtr = (candles: Candle[], period = 14) => {
+  const ranges = trueRanges(candles)
+  if (ranges.length < period) {
+    return mean(ranges) || 0
+  }
+  return mean(ranges.slice(-period))
+}
+
+const evaluateEntryFilters = (candles: Candle[], expiry: string): EntryFilters => {
+  const closes = candles.map((candle) => candle.close)
+  const lastClose = closes.at(-1) ?? 0
+  const atr = computeAtr(candles, 14)
+  const last = candles.at(-1)
+  const lastRange = last ? last.high - last.low : 0
+  const spikeOk = atr > 0 ? lastRange <= atr * 2 : true
+
+  const returns = makeReturnSeries(candles).slice(-60)
+  let ewmaVariance = 0
+  for (const value of returns) {
+    ewmaVariance = 0.92 * ewmaVariance + 0.08 * value * value
+  }
+  const ewmaVol = Math.sqrt(ewmaVariance)
+  // Quiet markets lack follow-through; extreme vol is unstable for short expiry.
+  const volBandOk = ewmaVol >= 0.00035 && ewmaVol <= 0.0045
+
+  const maPeriod = 50
+  const maWindow = closes.slice(-maPeriod)
+  const maNow = mean(maWindow.length ? maWindow : closes)
+  const maPrevWindow = closes.slice(-(maPeriod + 10), -10)
+  const maPrev = mean(maPrevWindow.length ? maPrevWindow : closes.slice(0, Math.max(1, closes.length - 10)))
+  const slopeVsAtr = atr > 0 ? (maNow - maPrev) / atr : 0
+  const slopeOk = Math.abs(slopeVsAtr) >= 1
+
+  let crosses = 0
+  const lookback = Math.min(20, closes.length - 1)
+  for (let index = closes.length - lookback; index < closes.length; index += 1) {
+    if (index <= 0) continue
+    const prevSide = closes[index - 1] >= maNow
+    const side = closes[index] >= maNow
+    if (prevSide !== side) crosses += 1
+  }
+  const chopOk = crosses <= 2
+
+  const higherTfBucket = expiry === '15m' ? 15 : expiry === '5m' ? 5 : 3
+  const higherTf = makeAggregated(candles, higherTfBucket)
+  const higherTrend =
+    ((higherTf.at(-1)?.close ?? lastClose) - (higherTf.at(-4)?.close ?? higherTf[0]?.close ?? lastClose)) /
+    (lastClose || 1)
+  const microTrend = ((closes.at(-1) ?? 0) - (closes.at(-6) ?? 0)) / (lastClose || 1)
+  const mtfHardOk = Math.sign(microTrend || 0) !== 0 && Math.sign(microTrend) === Math.sign(higherTrend)
+
+  const failed: string[] = []
+  if (!volBandOk) failed.push('vol-band')
+  if (!spikeOk) failed.push('post-spike')
+  if (!slopeOk) failed.push('flat-slope')
+  if (!chopOk) failed.push('chop')
+  if (!mtfHardOk) failed.push('mtf-conflict')
+
+  return {
+    atr,
+    volBandOk,
+    spikeOk,
+    slopeOk,
+    chopOk,
+    mtfHardOk,
+    microTrend,
+    higherTrend,
+    summary: failed.length ? `filters blocked: ${failed.join(', ')}` : 'filters clear for selective entry',
+  }
+}
+
 const stageStatusFromBias = (bias: number, hardThreshold = 0.22): StageStatus => {
   const absolute = Math.abs(bias)
   if (absolute >= hardThreshold) {
@@ -198,13 +293,6 @@ const computeAnalysis = (candles: Candle[], expiry: string): StageResult[] => {
 
   const waveletBias = clamp((shortMean - longMean) / (lastClose || 1) * 55, -1, 1)
 
-  const madBias =
-    clamp(
-      mad < 0.0016 ? Math.sign(latestReturn || waveletBias || 1) * 0.78 : Math.sign(latestReturn || 1) * 0.18,
-      -1,
-      1,
-    )
-
   let filtered = closes[0] ?? 0
   let velocity = 0
   for (const close of closes.slice(1)) {
@@ -228,8 +316,9 @@ const computeAnalysis = (candles: Candle[], expiry: string): StageResult[] => {
     ewmaVariance = 0.92 * ewmaVariance + 0.08 * value * value
   }
   const ewmaVol = Math.sqrt(ewmaVariance)
+  const ewmaTradable = ewmaVol >= 0.00035 && ewmaVol <= 0.0045
   const ewmaBias = clamp(
-    ewmaVol < 0.0025 ? Math.sign(waveletBias || latestReturn || 1) * 0.68 : Math.sign(waveletBias || 1) * 0.14,
+    ewmaTradable ? Math.sign(waveletBias || latestReturn || 1) * 0.55 : 0,
     -1,
     1,
   )
@@ -239,8 +328,9 @@ const computeAnalysis = (candles: Candle[], expiry: string): StageResult[] => {
     garchVariance = 0.000001 + 0.14 * value * value + 0.82 * garchVariance
   }
   const garchVol = Math.sqrt(garchVariance)
+  const garchTradable = garchVol >= 0.0004 && garchVol <= 0.005
   const garchBias = clamp(
-    garchVol < 0.0032 ? Math.sign(kalmanBias || 1) * 0.66 : Math.sign(kalmanBias || 1) * 0.1,
+    garchTradable ? Math.sign(kalmanBias || 1) * 0.55 : 0,
     -1,
     1,
   )
@@ -266,7 +356,11 @@ const computeAnalysis = (candles: Candle[], expiry: string): StageResult[] => {
     ((higherTf.at(-1)?.close ?? lastClose) - (higherTf.at(-4)?.close ?? higherTf[0]?.close ?? lastClose)) /
     (lastClose || 1)
   const microTrend = ((closes.at(-1) ?? 0) - (closes.at(-6) ?? 0)) / (lastClose || 1)
-  const mtfBias = clamp((microTrend * 0.5 + higherTrend * 0.5) * 55, -1, 1)
+  // Hard MTF: only confirm when micro and higher TF share direction; otherwise veto-ish soft/fail.
+  const mtfAligned = Math.sign(microTrend || 0) !== 0 && Math.sign(microTrend) === Math.sign(higherTrend)
+  const mtfBias = mtfAligned
+    ? clamp(Math.sign(microTrend) * Math.min(1, (Math.abs(microTrend) + Math.abs(higherTrend)) * 40), -1, 1)
+    : 0
 
   return [
     {
@@ -278,10 +372,10 @@ const computeAnalysis = (candles: Candle[], expiry: string): StageResult[] => {
     },
     {
       name: STAGE_NAMES[1],
-      status: stageStatusFromBias(madBias),
-      lean: mad < 0.0016 ? stageLeanFromBias(madBias, 0.16) : 'NEUTRAL',
-      bias: madBias,
-      detail: `noise ${mad < 0.0016 ? 'contained' : 'elevated'} (MAD ${(mad * 100).toFixed(2)}%)`,
+      status: mad < 0.0018 ? 'pass' : 'fail',
+      lean: 'NEUTRAL',
+      bias: mad < 0.0018 ? 0.2 : -0.2,
+      detail: `noise gate MAD ${(mad * 100).toFixed(3)}% ${mad < 0.0018 ? 'ok' : 'too noisy'}`,
     },
     {
       name: STAGE_NAMES[2],
@@ -299,17 +393,17 @@ const computeAnalysis = (candles: Candle[], expiry: string): StageResult[] => {
     },
     {
       name: STAGE_NAMES[4],
-      status: stageStatusFromBias(ewmaBias),
-      lean: ewmaVol < 0.0025 ? stageLeanFromBias(ewmaBias, 0.12) : 'NEUTRAL',
+      status: ewmaTradable ? 'pass' : 'fail',
+      lean: 'NEUTRAL',
       bias: ewmaBias,
-      detail: `EWMA vol ${(ewmaVol * 100).toFixed(2)}% ${ewmaVol < 0.0025 ? 'tradable' : 'hot'}`,
+      detail: `EWMA vol-band ${(ewmaVol * 100).toFixed(3)}% ${ewmaTradable ? 'ok' : 'reject quiet/hot'}`,
     },
     {
       name: STAGE_NAMES[5],
-      status: stageStatusFromBias(garchBias),
-      lean: garchVol < 0.0032 ? stageLeanFromBias(garchBias, 0.12) : 'NEUTRAL',
+      status: garchTradable ? 'pass' : 'fail',
+      lean: 'NEUTRAL',
       bias: garchBias,
-      detail: `conditional vol ${(garchVol * 100).toFixed(2)}% ${garchVol < 0.0032 ? 'within gate' : 'risk gate'}`,
+      detail: `GARCH vol-band ${(garchVol * 100).toFixed(3)}% ${garchTradable ? 'ok' : 'reject quiet/hot'}`,
     },
     {
       name: STAGE_NAMES[6],
@@ -320,10 +414,12 @@ const computeAnalysis = (candles: Candle[], expiry: string): StageResult[] => {
     },
     {
       name: STAGE_NAMES[7],
-      status: stageStatusFromBias(mtfBias),
-      lean: stageLeanFromBias(mtfBias),
+      status: mtfAligned ? stageStatusFromBias(mtfBias) : 'fail',
+      lean: mtfAligned ? stageLeanFromBias(mtfBias) : 'NEUTRAL',
       bias: mtfBias,
-      detail: `higher timeframe ${mtfBias > 0 ? 'confirms' : 'disagrees with'} current move`,
+      detail: mtfAligned
+        ? `hard MTF confirm ${mtfBias > 0 ? 'up' : 'down'}`
+        : 'hard MTF conflict: micro vs higher TF disagree',
     },
   ]
 }
@@ -621,56 +717,60 @@ const buildSignal = (
   precisionMode: boolean,
 ): SignalResult => {
   const stages = computeAnalysis(candles, expiry)
-  const bullish = stages.filter((stage) => stage.bias > 0.08).length
-  const bearish = stages.filter((stage) => stage.bias < -0.08).length
+  const filters = evaluateEntryFilters(candles, expiry)
+  const bullish = stages.filter((stage) => stage.bias > 0.08 && stage.lean === 'CALL').length
+  const bearish = stages.filter((stage) => stage.bias < -0.08 && stage.lean === 'PUT').length
   const leanCall = stages.filter((stage) => stage.lean === 'CALL').length
   const leanPut = stages.filter((stage) => stage.lean === 'PUT').length
   const blockers = stages.filter((stage) => stage.status === 'fail').length
   const softs = stages.filter((stage) => stage.status === 'soft').length
   const criticalFail = stages.some(
-    (stage) => stage.status === 'fail' && (stage.name === 'CUSUM' || stage.name === 'GARCH(1,1)' || stage.name === 'EWMA'),
+    (stage) => stage.status === 'fail' && (stage.name === 'CUSUM' || stage.name === 'GARCH(1,1)' || stage.name === 'EWMA' || stage.name === 'MAD' || stage.name === 'MTF'),
   )
   const mtf = stages.find((stage) => stage.name === 'MTF')
+  const wavelet = stages.find((stage) => stage.name === 'Wavelet')
+  const kalman = stages.find((stage) => stage.name === 'Kalman')
+  const contextClear = filters.volBandOk && filters.spikeOk && filters.slopeOk && filters.chopOk && filters.mtfHardOk
   let direction: Direction = 'NO TRADE'
 
   if (precisionMode) {
+    const coreCall = wavelet?.lean === 'CALL' && kalman?.lean === 'CALL' && mtf?.lean === 'CALL'
+    const corePut = wavelet?.lean === 'PUT' && kalman?.lean === 'PUT' && mtf?.lean === 'PUT'
     const strongCall =
+      contextClear &&
       !criticalFail &&
       blockers === 0 &&
       softs === 0 &&
-      bullish >= 6 &&
-      bullish - bearish >= 3 &&
-      leanCall >= 5 &&
-      leanCall - leanPut >= 3 &&
-      mtf?.lean === 'CALL'
+      coreCall &&
+      bullish >= 3 &&
+      leanCall >= 3 &&
+      leanCall - leanPut >= 2
     const strongPut =
+      contextClear &&
       !criticalFail &&
       blockers === 0 &&
       softs === 0 &&
-      bearish >= 6 &&
-      bearish - bullish >= 3 &&
-      leanPut >= 5 &&
-      leanPut - leanCall >= 3 &&
-      mtf?.lean === 'PUT'
+      corePut &&
+      bearish >= 3 &&
+      leanPut >= 3 &&
+      leanPut - leanCall >= 2
 
     if (strongCall) {
       direction = 'CALL'
     } else if (strongPut) {
       direction = 'PUT'
     }
-  } else if (blockers <= 1 && !criticalFail && bullish >= 5 && bullish - bearish >= 2) {
+  } else if (contextClear && blockers <= 1 && !criticalFail && leanCall >= 4 && leanCall - leanPut >= 2 && mtf?.lean === 'CALL') {
     direction = 'CALL'
-  } else if (blockers <= 1 && !criticalFail && bearish >= 5 && bearish - bullish >= 2) {
+  } else if (contextClear && blockers <= 1 && !criticalFail && leanPut >= 4 && leanPut - leanCall >= 2 && mtf?.lean === 'PUT') {
     direction = 'PUT'
   }
 
-  const directionalCount = direction === 'CALL' ? bullish : direction === 'PUT' ? bearish : Math.max(bullish, bearish)
-  const leanCount = direction === 'CALL' ? leanCall : direction === 'PUT' ? leanPut : Math.max(leanCall, leanPut)
-  const rawAgreement = ((directionalCount * 0.55 + leanCount * 0.45 + (8 - blockers) * 0.25 - softs * 0.2) / 8) * 100
-  const agreement = clamp(Math.round(rawAgreement), 38, 96)
+  const directionalCount = direction === 'CALL' ? Math.max(bullish, leanCall) : direction === 'PUT' ? Math.max(bearish, leanPut) : Math.max(bullish, bearish, leanCall, leanPut)
+  const rawAgreement = ((directionalCount * 0.5 + (contextClear ? 2.5 : 0) + (8 - blockers) * 0.25 - softs * 0.25) / 8) * 100
+  const agreement = clamp(Math.round(rawAgreement), 35, 96)
 
-  // Precision mode suppresses weak CALL/PUT by forcing NO TRADE below the selective threshold.
-  if (precisionMode && direction !== 'NO TRADE' && (agreement < PRECISION_MIN_AGREEMENT || criticalFail || blockers > 0 || softs > 0)) {
+  if (precisionMode && direction !== 'NO TRADE' && (agreement < PRECISION_MIN_AGREEMENT || !contextClear || criticalFail || blockers > 0 || softs > 0)) {
     direction = 'NO TRADE'
   }
   const now = Date.now()
@@ -693,6 +793,7 @@ const buildSignal = (
     lastUpdateLabel: `${formatClock(lastUpdate)} last closed candle`,
     fetchedAtLabel: `${formatClock(now)} recomputed from latest candles`,
     candleCount: candles.length,
+    filterSummary: filters.summary,
     marketLabel: instrumentLabel,
     latestPrice: formatPrice(price),
     changeLabel: `${change >= 0 ? '+' : ''}${change.toFixed(2)}% vs previous candle`,
@@ -723,7 +824,7 @@ const isHighQualitySignal = (signal: SignalResult, precisionMode: boolean) => {
   const fails = signal.stages.filter((stage) => stage.status === 'fail')
   const softs = signal.stages.filter((stage) => stage.status === 'soft')
   const criticalFail = fails.some(
-    (stage) => stage.name === 'CUSUM' || stage.name === 'GARCH(1,1)' || stage.name === 'EWMA',
+    (stage) => stage.name === 'CUSUM' || stage.name === 'GARCH(1,1)' || stage.name === 'EWMA' || stage.name === 'MAD' || stage.name === 'MTF',
   )
   const leanCall = signal.stages.filter((stage) => stage.lean === 'CALL').length
   const leanPut = signal.stages.filter((stage) => stage.lean === 'PUT').length
@@ -736,7 +837,8 @@ const isHighQualitySignal = (signal: SignalResult, precisionMode: boolean) => {
     (signal.direction === 'PUT' && mtf?.lean === 'PUT')
 
   if (precisionMode) {
-    return !criticalFail && fails.length === 0 && softs.length === 0 && leanMajority && mtfAligned
+    const filtersClear = !signal.filterSummary.startsWith('filters blocked')
+    return !criticalFail && fails.length === 0 && softs.length === 0 && leanMajority && mtfAligned && filtersClear
   }
 
   return fails.length <= 1 && !criticalFail
@@ -754,6 +856,9 @@ function App() {
   const [goldForecasts, setGoldForecasts] = useState<GoldForecast[]>(() => loadGoldForecasts())
   const [resolverNote, setResolverNote] = useState('Waiting for gold signals to expire.')
   const [precisionMode, setPrecisionMode] = useState(true)
+  const [compactDocked, setCompactDocked] = useState(false)
+  const [pipSupported] = useState(() => typeof window !== 'undefined' && 'documentPictureInPicture' in window)
+  const [pipActive, setPipActive] = useState(false)
   const [autoMonitor, setAutoMonitor] = useState(false)
   const [monitorStatus, setMonitorStatus] = useState('Auto-monitor off')
   const [toast, setToast] = useState<string | null>(null)
@@ -765,6 +870,8 @@ function App() {
   const lastNotifyAtRef = useRef(0)
   const autoMonitorRef = useRef(false)
   const precisionModeRef = useRef(true)
+  const pipWindowRef = useRef<Window | null>(null)
+  const signalRef = useRef<SignalResult | null>(null)
   const selectedSymbolRef = useRef(selectedSymbol)
   const expiryRef = useRef(expiry)
   const marketRef = useRef(market)
@@ -781,6 +888,7 @@ function App() {
 
   autoMonitorRef.current = autoMonitor
   precisionModeRef.current = precisionMode
+  signalRef.current = signal
   selectedSymbolRef.current = selectedSymbol
   expiryRef.current = expiry
   marketRef.current = market
@@ -913,6 +1021,89 @@ function App() {
     }
   }
 
+
+  const renderCompactMarkup = (current: SignalResult | null) => {
+    const direction = current?.direction ?? '—'
+    const agreement = current ? `${current.agreement}%` : '—'
+    const source = current?.source ?? '—'
+    const asset = current?.marketLabel ?? selectedInstrument.label
+    const filters = current?.filterSummary ?? 'waiting'
+    return `
+      <div class="mini">
+        <div class="mini-title">CryptoAnalys · pinned</div>
+        <div class="mini-asset">${asset}</div>
+        <div class="mini-dir ${direction === 'CALL' ? 'call' : direction === 'PUT' ? 'put' : 'neutral'}">${direction}</div>
+        <div class="mini-row"><span>Agreement</span><strong>${agreement}</strong></div>
+        <div class="mini-row"><span>Source</span><strong>${source}</strong></div>
+        <div class="mini-row"><span>Expiry</span><strong>${expiry}</strong></div>
+        <div class="mini-filters">${filters}</div>
+        <div class="mini-note">Precision-first · not a guaranteed winrate</div>
+      </div>
+    `
+  }
+
+  const compactCss = `
+    body { margin:0; background:#0b1220; color:#e5edf8; font-family:Segoe UI,Arial,sans-serif; }
+    .mini { padding:14px; }
+    .mini-title { font-size:11px; letter-spacing:.08em; text-transform:uppercase; color:#7bb2ff; }
+    .mini-asset { margin-top:8px; font-size:14px; color:#9bb0c8; }
+    .mini-dir { margin:8px 0; font-size:28px; font-weight:700; }
+    .mini-dir.call { color:#3ed3a3; }
+    .mini-dir.put { color:#ff9a62; }
+    .mini-dir.neutral { color:#ffd166; }
+    .mini-row { display:flex; justify-content:space-between; gap:12px; padding:4px 0; font-size:13px; color:#9bb0c8; }
+    .mini-row strong { color:#e5edf8; }
+    .mini-filters { margin-top:10px; font-size:12px; color:#8ca3bf; }
+    .mini-note { margin-top:10px; font-size:11px; color:#7f92ab; }
+  `
+
+  const syncPipContent = () => {
+    const pipWindow = pipWindowRef.current
+    if (!pipWindow || pipWindow.closed) {
+      return
+    }
+    pipWindow.document.body.innerHTML = renderCompactMarkup(signalRef.current)
+  }
+
+  const closePip = () => {
+    if (pipWindowRef.current && !pipWindowRef.current.closed) {
+      pipWindowRef.current.close()
+    }
+    pipWindowRef.current = null
+    setPipActive(false)
+  }
+
+  const openPinnedWindow = async () => {
+    const dpi = (window as any).documentPictureInPicture
+    if (dpi?.requestWindow) {
+      try {
+        if (dpi.window) {
+          closePip()
+        }
+        const pipWindow: Window = await dpi.requestWindow({ width: 320, height: 280 })
+        pipWindowRef.current = pipWindow
+        const style = pipWindow.document.createElement('style')
+        style.textContent = compactCss
+        pipWindow.document.head.append(style)
+        pipWindow.document.body.innerHTML = renderCompactMarkup(signal)
+        pipWindow.addEventListener('pagehide', () => {
+          pipWindowRef.current = null
+          setPipActive(false)
+        })
+        setPipActive(true)
+        setCompactDocked(false)
+        setMonitorStatus('Pinned via Document Picture-in-Picture (always-on-top where supported).')
+        return
+      } catch (error) {
+        setMonitorStatus(`PiP unavailable (${error instanceof Error ? error.message : 'error'}); using docked compact mode.`)
+      }
+    }
+
+    setCompactDocked(true)
+    setPipActive(false)
+    setMonitorStatus('Docked compact mode on. For always-on-top outside the browser, use an OS always-on-top tool if needed; Document PiP unsupported here.')
+  }
+
   const recompute = async () => {
     const requestId = requestIdRef.current + 1
     requestIdRef.current = requestId
@@ -949,6 +1140,7 @@ function App() {
             latestPrice: 'n/a',
             changeLabel: 'n/a',
             candleCount: 0,
+            filterSummary: 'live data unavailable',
             stages: STAGE_NAMES.map((name) => ({
               name,
               status: 'fail',
@@ -1041,6 +1233,10 @@ function App() {
 
 
   useEffect(() => {
+    syncPipContent()
+  }, [signal, selectedSymbol, expiry])
+
+  useEffect(() => {
     if (!autoMonitor) {
       return
     }
@@ -1113,7 +1309,7 @@ function App() {
             Precision mode (selective entries)
           </label>
           <span className="monitorMeta">
-            Precision ON targets strict confluence: agreement ≥ {PRECISION_MIN_AGREEMENT}%, 0 fails, 0 softs, lean majority, MTF aligned. Default prefers NO TRADE. This aims for selective ~3:1-style filtering, not a guaranteed winrate.
+            Precision ON: agreement ≥ {PRECISION_MIN_AGREEMENT}%, 0 fails/softs, Wavelet+Kalman+MTF lean align, vol-band/ATR-spike/chop/slope filters clear. Prefers NO TRADE. Selective filtering ≠ guaranteed winrate.
           </span>
         </div>
 
@@ -1148,6 +1344,31 @@ function App() {
           <span className="monitorMeta">Notification permission: {notificationPermission}</span>
         </div>
 
+
+        <div className="monitorRow">
+          <div className="pinActions">
+            <button type="button" className="secondaryBtn" onClick={() => void openPinnedWindow()}>
+              Закрепить mini-window
+            </button>
+            <button
+              type="button"
+              className="secondaryBtn"
+              onClick={() => {
+                closePip()
+                setCompactDocked((value) => !value)
+              }}
+            >
+              {compactDocked ? 'Hide docked compact' : 'Dock compact view'}
+            </button>
+          </div>
+          <span className="monitorMeta">
+            {pipSupported
+              ? 'Document Picture-in-Picture supported in this browser (always-on-top floating window).'
+              : 'Document PiP not supported here — use docked compact fallback. OS always-on-top utilities can keep the browser window visible.'}
+          </span>
+          <span className="monitorMeta">{pipActive ? 'PiP pin active' : compactDocked ? 'Docked compact active' : 'Pin off'}</span>
+        </div>
+
         {signal ? (
           <>
             <div
@@ -1161,6 +1382,7 @@ function App() {
               <span>{signal.fetchedAtLabel}</span>
               <span>Candles used: {signal.candleCount} x 1m</span>
               <span>{precisionMode ? 'Precision mode active: selective NO TRADE unless strong confluence' : 'Standard mode: looser entry gates'}</span>
+              <span>{signal.filterSummary}</span>
             </div>
 
             <article className="signal">
@@ -1235,7 +1457,7 @@ function App() {
         </p>
         <p className="goldMeta">
           This is the model pass-rate on evaluated gold signals only (wins ÷ evaluated), not a guaranteed future winrate.
-          Outcomes are checked after each signal expiry against later live PAXG/USDT gold-proxy candles.
+          Outcomes are checked after each signal expiry against later live Yahoo GC=F candles when available.
           NO TRADE and flat/unmatched candles are excluded from the rate.
         </p>
         <p className="goldMeta">{resolverNote}</p>

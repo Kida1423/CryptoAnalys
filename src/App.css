@@ -303,3 +303,52 @@ button:disabled {
   color: #e5edf8;
   font-weight: 600;
 }
+
+
+.pinActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.secondaryBtn {
+  margin-top: 0;
+  background: #18253a;
+  border-color: #35507a;
+}
+
+.compactDock {
+  position: sticky;
+  top: 12px;
+  z-index: 25;
+  margin-bottom: 14px;
+  padding: 12px;
+  border-radius: 14px;
+  border: 1px solid #2d4467;
+  background: rgba(11, 18, 32, 0.96);
+}
+
+.compactDockHead,
+.compactDockBody,
+.compactDockActions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.compactDockBody {
+  margin-top: 8px;
+  font-size: 14px;
+}
+
+.compactDockActions {
+  margin-top: 10px;
+  justify-content: flex-start;
+}
+
+.compactDock small {
+  display: block;
+  margin-top: 8px;
+  color: #8ca3bf;
+}
