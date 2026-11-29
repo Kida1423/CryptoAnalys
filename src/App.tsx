@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 import heroImage from './assets/site-hero.png'
 import signalImage from './assets/site-signal.png'
@@ -7,12 +7,13 @@ import profileImage from './assets/site-profile.png'
 type MarketMode = 'live' | 'otc'
 type Direction = 'CALL' | 'PUT' | 'NO TRADE'
 type StageLean = 'CALL' | 'PUT' | 'NEUTRAL'
-type SourceKind = 'LIVE DATA' | 'DEMO/SYNTHETIC'
+type SourceKind = 'LIVE DATA' | 'DEMO/SYNTHETIC' | 'LIVE UNAVAILABLE'
 type StageStatus = 'pass' | 'soft' | 'fail'
 
 type Instrument = {
   label: string
   symbol: string
+  sourceNote: string
 }
 
 type Candle = {
@@ -58,22 +59,22 @@ type HistoryItem = {
 }
 
 const LIVE_INSTRUMENTS: Instrument[] = [
-  { label: 'BTC/USDT', symbol: 'BTCUSDT' },
-  { label: 'ETH/USDT', symbol: 'ETHUSDT' },
-  { label: 'SOL/USDT', symbol: 'SOLUSDT' },
-  { label: 'XRP/USDT', symbol: 'XRPUSDT' },
-  { label: 'BNB/USDT', symbol: 'BNBUSDT' },
-  { label: 'Gold (PAXG/USDT)', symbol: 'PAXGUSDT' },
-  { label: 'Euro (EUR/USDT)', symbol: 'EURUSDT' },
-  { label: 'US Dollar Proxy (USDC/USDT)', symbol: 'USDCUSDT' },
+  { label: 'BTC/USDT', symbol: 'BTCUSDT', sourceNote: 'Binance Vision spot 1m klines' },
+  { label: 'ETH/USDT', symbol: 'ETHUSDT', sourceNote: 'Binance Vision spot 1m klines' },
+  { label: 'SOL/USDT', symbol: 'SOLUSDT', sourceNote: 'Binance Vision spot 1m klines' },
+  { label: 'XRP/USDT', symbol: 'XRPUSDT', sourceNote: 'Binance Vision spot 1m klines' },
+  { label: 'BNB/USDT', symbol: 'BNBUSDT', sourceNote: 'Binance Vision spot 1m klines' },
+  { label: 'Gold (PAXG/USDT)', symbol: 'PAXGUSDT', sourceNote: 'Binance Vision tokenized gold proxy 1m klines' },
+  { label: 'Euro (EUR/USDT)', symbol: 'EURUSDT', sourceNote: 'Binance Vision euro proxy 1m klines' },
+  { label: 'US Dollar Proxy (USDC/USDT)', symbol: 'USDCUSDT', sourceNote: 'Binance Vision dollar proxy 1m klines' },
 ]
 
 const OTC_INSTRUMENTS: Instrument[] = [
-  { label: 'Gold OTC', symbol: 'XAUUSD_OTC' },
-  { label: 'EUR/USD OTC', symbol: 'EURUSD_OTC' },
-  { label: 'GBP/USD OTC', symbol: 'GBPUSD_OTC' },
-  { label: 'USD/JPY OTC', symbol: 'USDJPY_OTC' },
-  { label: 'AUD/CAD OTC', symbol: 'AUDCAD_OTC' },
+  { label: 'Gold OTC', symbol: 'XAUUSD_OTC', sourceNote: 'Synthetic OTC demo candles' },
+  { label: 'EUR/USD OTC', symbol: 'EURUSD_OTC', sourceNote: 'Synthetic OTC demo candles' },
+  { label: 'GBP/USD OTC', symbol: 'GBPUSD_OTC', sourceNote: 'Synthetic OTC demo candles' },
+  { label: 'USD/JPY OTC', symbol: 'USDJPY_OTC', sourceNote: 'Synthetic OTC demo candles' },
+  { label: 'AUD/CAD OTC', symbol: 'AUDCAD_OTC', sourceNote: 'Synthetic OTC demo candles' },
 ]
 
 const EXPIRIES = ['1m', '2m', '3m', '5m', '15m']
@@ -434,6 +435,7 @@ function App() {
   const [history, setHistory] = useState<HistoryItem[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const requestIdRef = useRef(0)
 
   useEffect(() => {
     setSelectedSymbol(instruments[0].symbol)
@@ -442,26 +444,59 @@ function App() {
   const selectedInstrument = instruments.find((instrument) => instrument.symbol === selectedSymbol) ?? instruments[0]
 
   const recompute = async () => {
+    const requestId = requestIdRef.current + 1
+    requestIdRef.current = requestId
     setLoading(true)
     setError(null)
 
     try {
       let candles: Candle[]
-      let source: SourceKind = 'DEMO/SYNTHETIC'
-      let sourceDetail = 'Synthetic candles are being used for demonstration only; this is not a live forecast.'
+      let source: SourceKind
+      let sourceDetail: string
 
       if (market === 'live') {
         try {
           candles = await fetchLiveCandles(selectedInstrument.symbol)
           source = 'LIVE DATA'
-          sourceDetail = 'Fetched from Binance Vision 1m klines and recomputed from the newest closed candles.'
+          sourceDetail = `Fetched from ${selectedInstrument.sourceNote} and recomputed from the newest closed candles.`
         } catch (liveError) {
-          candles = makeSyntheticCandles(selectedInstrument.symbol, 180)
-          sourceDetail = `Live fetch failed (${liveError instanceof Error ? liveError.message : 'unknown error'}); switched to synthetic demo candles.`
+          if (requestId !== requestIdRef.current) {
+            return
+          }
+
+          source = 'LIVE UNAVAILABLE'
+          sourceDetail = `Live fetch failed (${liveError instanceof Error ? liveError.message : 'unknown error'}). No synthetic fallback is used in Live mode.`
+          setSignal({
+            direction: 'NO TRADE',
+            agreement: 0,
+            signalTime: `${formatClock(Date.now())} (local browser time)`,
+            entryWindow: 'n/a',
+            source,
+            sourceDetail,
+            lastUpdateLabel: 'no live candle loaded',
+            fetchedAtLabel: `${formatClock(Date.now())} live request failed`,
+            marketLabel: selectedInstrument.label,
+            latestPrice: 'n/a',
+            changeLabel: 'n/a',
+            stages: STAGE_NAMES.map((name) => ({
+              name,
+              status: 'fail',
+              lean: 'NEUTRAL',
+              bias: 0,
+              detail: 'live data unavailable for this request',
+            })),
+          })
           setError(sourceDetail)
+          return
         }
       } else {
+        source = 'DEMO/SYNTHETIC'
+        sourceDetail = `${selectedInstrument.sourceNote}. This mode is for demo only and is not a live forecast.`
         candles = makeSyntheticCandles(selectedInstrument.symbol, 180)
+      }
+
+      if (requestId !== requestIdRef.current) {
+        return
       }
 
       const nextSignal = buildSignal(candles, source, sourceDetail, selectedInstrument.label, expiry)
@@ -478,7 +513,9 @@ function App() {
         ...previous,
       ].slice(0, 6))
     } finally {
-      setLoading(false)
+      if (requestId === requestIdRef.current) {
+        setLoading(false)
+      }
     }
   }
 
@@ -535,7 +572,11 @@ function App() {
 
         {signal ? (
           <>
-            <div className={`sourceBanner ${signal.source === 'LIVE DATA' ? 'live' : 'demo'}`}>
+            <div
+              className={`sourceBanner ${
+                signal.source === 'LIVE DATA' ? 'live' : signal.source === 'DEMO/SYNTHETIC' ? 'demo' : 'unavailable'
+              }`}
+            >
               <strong>{signal.source}</strong>
               <span>{signal.sourceDetail}</span>
               <span>{signal.lastUpdateLabel}</span>
@@ -643,6 +684,9 @@ function App() {
         </p>
         <p>
           Live mode использует последние 1m-свечи Binance Vision. OTC mode всегда synthetic demo.
+        </p>
+        <p>
+          Если live-запрос не проходит, интерфейс показывает LIVE UNAVAILABLE и не подменяет его synthetic-данными.
         </p>
         <p>Сервис не запрашивает логин и пароль от брокера.</p>
       </footer>

@@ -100,6 +100,11 @@ button:disabled {
   background: rgba(74, 54, 18, 0.35);
 }
 
+.sourceBanner.unavailable {
+  border-color: rgba(255, 114, 94, 0.55);
+  background: rgba(72, 26, 18, 0.42);
+}
+
 .signal {
   margin-top: 14px;
   display: grid;
