@@ -1,34 +1,476 @@
+import { useEffect, useMemo, useState } from 'react'
 import './App.css'
 import heroImage from './assets/site-hero.png'
 import signalImage from './assets/site-signal.png'
 import profileImage from './assets/site-profile.png'
 
-const stages = [
-  'Wavelet',
-  'MAD',
-  'Kalman',
-  'PACF',
-  'EWMA',
-  'GARCH(1,1)',
-  'CUSUM',
-  'MTF',
+type MarketMode = 'live' | 'otc'
+type Direction = 'CALL' | 'PUT' | 'NO TRADE'
+type SourceKind = 'LIVE DATA' | 'DEMO/SYNTHETIC'
+type StageStatus = 'pass' | 'soft' | 'fail'
+
+type Instrument = {
+  label: string
+  symbol: string
+}
+
+type Candle = {
+  openTime: number
+  closeTime: number
+  open: number
+  high: number
+  low: number
+  close: number
+  volume: number
+}
+
+type StageResult = {
+  name: string
+  status: StageStatus
+  bias: number
+  detail: string
+}
+
+type SignalResult = {
+  direction: Direction
+  agreement: number
+  signalTime: string
+  entryWindow: string
+  source: SourceKind
+  sourceDetail: string
+  lastUpdateLabel: string
+  fetchedAtLabel: string
+  marketLabel: string
+  latestPrice: string
+  changeLabel: string
+  stages: StageResult[]
+}
+
+type HistoryItem = {
+  stamp: string
+  asset: string
+  direction: Direction
+  expiry: string
+  agreement: string
+  source: SourceKind
+}
+
+const LIVE_INSTRUMENTS: Instrument[] = [
+  { label: 'BTC/USDT', symbol: 'BTCUSDT' },
+  { label: 'ETH/USDT', symbol: 'ETHUSDT' },
+  { label: 'SOL/USDT', symbol: 'SOLUSDT' },
+  { label: 'XRP/USDT', symbol: 'XRPUSDT' },
+  { label: 'BNB/USDT', symbol: 'BNBUSDT' },
 ]
 
-const history = [
-  { asset: 'BTC/USDT', direction: 'CALL', expiry: '3m', confidence: '74%', outcome: 'PENDING' },
-  { asset: 'SOL/USDT', direction: 'NO TRADE', expiry: '5m', confidence: '58%', outcome: 'SKIP' },
-  { asset: 'ETH/USDT', direction: 'PUT', expiry: '2m', confidence: '69%', outcome: 'WIN' },
+const OTC_INSTRUMENTS: Instrument[] = [
+  { label: 'EUR/USD OTC', symbol: 'EURUSD_OTC' },
+  { label: 'GBP/USD OTC', symbol: 'GBPUSD_OTC' },
+  { label: 'USD/JPY OTC', symbol: 'USDJPY_OTC' },
+  { label: 'AUD/CAD OTC', symbol: 'AUDCAD_OTC' },
 ]
+
+const EXPIRIES = ['1m', '2m', '3m', '5m', '15m']
+const STAGE_NAMES = ['Wavelet', 'MAD', 'Kalman', 'PACF', 'EWMA', 'GARCH(1,1)', 'CUSUM', 'MTF']
+
+const mean = (values: number[]) =>
+  values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : 0
+
+const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value))
+
+const formatClock = (timestamp: number) =>
+  new Date(timestamp).toLocaleTimeString([], {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  })
+
+const formatPrice = (price: number) =>
+  price >= 100 ? price.toFixed(2) : price >= 1 ? price.toFixed(4) : price.toFixed(6)
+
+const makeReturnSeries = (candles: Candle[]) =>
+  candles.slice(1).map((candle, index) => {
+    const previous = candles[index].close
+    return previous === 0 ? 0 : (candle.close - previous) / previous
+  })
+
+const makeAggregated = (candles: Candle[], bucket: number) => {
+  const aggregated: Candle[] = []
+
+  for (let index = bucket - 1; index < candles.length; index += bucket) {
+    const group = candles.slice(index - bucket + 1, index + 1)
+    if (!group.length) {
+      continue
+    }
+
+    aggregated.push({
+      openTime: group[0].openTime,
+      closeTime: group[group.length - 1].closeTime,
+      open: group[0].open,
+      high: Math.max(...group.map((entry) => entry.high)),
+      low: Math.min(...group.map((entry) => entry.low)),
+      close: group[group.length - 1].close,
+      volume: group.reduce((sum, entry) => sum + entry.volume, 0),
+    })
+  }
+
+  return aggregated
+}
+
+const stageStatusFromBias = (bias: number, hardThreshold = 0.22): StageStatus => {
+  const absolute = Math.abs(bias)
+  if (absolute >= hardThreshold) {
+    return 'pass'
+  }
+  if (absolute >= 0.08) {
+    return 'soft'
+  }
+  return 'fail'
+}
+
+const computeAnalysis = (candles: Candle[], expiry: string): StageResult[] => {
+  const closes = candles.map((candle) => candle.close)
+  const returns = makeReturnSeries(candles)
+  const lastClose = closes.at(-1) ?? 0
+  const recentCloses = closes.slice(-12)
+  const earlierCloses = closes.slice(-24, -12)
+  const shortMean = mean(recentCloses)
+  const longMean = mean(earlierCloses.length ? earlierCloses : closes.slice(-24))
+  const recentReturns = returns.slice(-20)
+  const medianReturn = [...recentReturns].sort((a, b) => a - b)[Math.floor(recentReturns.length / 2)] ?? 0
+  const mad =
+    mean(
+      recentReturns.map((entry) => Math.abs(entry - medianReturn)),
+    ) || 0
+  const latestReturn = recentReturns.at(-1) ?? 0
+
+  const waveletBias = clamp((shortMean - longMean) / (lastClose || 1) * 55, -1, 1)
+
+  const madBias =
+    clamp(
+      mad < 0.0016 ? Math.sign(latestReturn || waveletBias || 1) * 0.78 : Math.sign(latestReturn || 1) * 0.18,
+      -1,
+      1,
+    )
+
+  let filtered = closes[0] ?? 0
+  let velocity = 0
+  for (const close of closes.slice(1)) {
+    const prediction = filtered + velocity
+    const innovation = close - prediction
+    filtered = prediction + 0.22 * innovation
+    velocity = velocity + 0.08 * innovation
+  }
+  const kalmanBias = clamp((lastClose - filtered) / (lastClose || 1) * 85 + velocity / (lastClose || 1) * 240, -1, 1)
+
+  const lag1 = returns.slice(-18)
+  const lag3 = returns.slice(-24)
+  const lag1Corr =
+    mean(lag1.slice(1).map((value, index) => value * lag1[index])) / ((mean(lag1.map((value) => value * value)) || 1))
+  const lag3Corr =
+    mean(lag3.slice(3).map((value, index) => value * lag3[index])) / ((mean(lag3.map((value) => value * value)) || 1))
+  const pacfBias = clamp((lag1Corr * 0.65 + lag3Corr * 0.35) * 1.8, -1, 1)
+
+  let ewmaVariance = 0
+  for (const value of returns.slice(-60)) {
+    ewmaVariance = 0.92 * ewmaVariance + 0.08 * value * value
+  }
+  const ewmaVol = Math.sqrt(ewmaVariance)
+  const ewmaBias = clamp(
+    ewmaVol < 0.0025 ? Math.sign(waveletBias || latestReturn || 1) * 0.68 : Math.sign(waveletBias || 1) * 0.14,
+    -1,
+    1,
+  )
+
+  let garchVariance = ewmaVariance || 0.000001
+  for (const value of returns.slice(-60)) {
+    garchVariance = 0.000001 + 0.14 * value * value + 0.82 * garchVariance
+  }
+  const garchVol = Math.sqrt(garchVariance)
+  const garchBias = clamp(
+    garchVol < 0.0032 ? Math.sign(kalmanBias || 1) * 0.66 : Math.sign(kalmanBias || 1) * 0.1,
+    -1,
+    1,
+  )
+
+  let positiveCusum = 0
+  let negativeCusum = 0
+  const cusumThreshold = (mad || 0.0005) * 3.2
+  for (const value of recentReturns) {
+    positiveCusum = Math.max(0, positiveCusum + value - cusumThreshold / 2)
+    negativeCusum = Math.min(0, negativeCusum + value + cusumThreshold / 2)
+  }
+  const cusumBias = clamp(
+    Math.abs(positiveCusum) > cusumThreshold || Math.abs(negativeCusum) > cusumThreshold
+      ? -0.85
+      : Math.sign(waveletBias + kalmanBias || 1) * 0.34,
+    -1,
+    1,
+  )
+
+  const higherTfBucket = expiry === '15m' ? 15 : expiry === '5m' ? 5 : 3
+  const higherTf = makeAggregated(candles, higherTfBucket)
+  const higherTrend =
+    ((higherTf.at(-1)?.close ?? lastClose) - (higherTf.at(-4)?.close ?? higherTf[0]?.close ?? lastClose)) /
+    (lastClose || 1)
+  const microTrend = ((closes.at(-1) ?? 0) - (closes.at(-6) ?? 0)) / (lastClose || 1)
+  const mtfBias = clamp((microTrend * 0.5 + higherTrend * 0.5) * 55, -1, 1)
+
+  return [
+    {
+      name: STAGE_NAMES[0],
+      status: stageStatusFromBias(waveletBias),
+      bias: waveletBias,
+      detail: `multiscale slope ${waveletBias > 0 ? 'up' : 'down'} (${(waveletBias * 100).toFixed(0)})`,
+    },
+    {
+      name: STAGE_NAMES[1],
+      status: stageStatusFromBias(madBias),
+      bias: madBias,
+      detail: `noise ${mad < 0.0016 ? 'contained' : 'elevated'} (MAD ${(mad * 100).toFixed(2)}%)`,
+    },
+    {
+      name: STAGE_NAMES[2],
+      status: stageStatusFromBias(kalmanBias),
+      bias: kalmanBias,
+      detail: `filtered trend ${kalmanBias > 0 ? 'above' : 'below'} baseline`,
+    },
+    {
+      name: STAGE_NAMES[3],
+      status: stageStatusFromBias(pacfBias),
+      bias: pacfBias,
+      detail: `return structure lag mix ${pacfBias > 0 ? 'supports upside' : 'leans downside'}`,
+    },
+    {
+      name: STAGE_NAMES[4],
+      status: stageStatusFromBias(ewmaBias),
+      bias: ewmaBias,
+      detail: `EWMA vol ${(ewmaVol * 100).toFixed(2)}% ${ewmaVol < 0.0025 ? 'tradable' : 'hot'}`,
+    },
+    {
+      name: STAGE_NAMES[5],
+      status: stageStatusFromBias(garchBias),
+      bias: garchBias,
+      detail: `conditional vol ${(garchVol * 100).toFixed(2)}% ${garchVol < 0.0032 ? 'within gate' : 'risk gate'}`,
+    },
+    {
+      name: STAGE_NAMES[6],
+      status: cusumBias < 0 ? 'fail' : stageStatusFromBias(cusumBias, 0.16),
+      bias: cusumBias,
+      detail: cusumBias < 0 ? 'regime break warning; veto pressure active' : 'no recent break strong enough to veto',
+    },
+    {
+      name: STAGE_NAMES[7],
+      status: stageStatusFromBias(mtfBias),
+      bias: mtfBias,
+      detail: `higher timeframe ${mtfBias > 0 ? 'confirms' : 'disagrees with'} current move`,
+    },
+  ]
+}
+
+const makeSyntheticCandles = (symbol: string, count: number) => {
+  const now = Date.now()
+  const minutes = 60_000
+  const seed = symbol.split('').reduce((sum, char) => sum + char.charCodeAt(0), 0)
+  const base =
+    symbol.includes('JPY') ? 149 :
+    symbol.includes('AUD') ? 0.91 :
+    symbol.includes('EUR') ? 1.08 :
+    symbol.includes('GBP') ? 1.27 :
+    symbol.includes('BTC') ? 59000 :
+    symbol.includes('ETH') ? 2900 :
+    symbol.includes('SOL') ? 135 :
+    symbol.includes('XRP') ? 0.61 :
+    640
+
+  const candles: Candle[] = []
+  let previousClose = base
+
+  for (let index = count - 1; index >= 0; index -= 1) {
+    const openTime = now - (index + 1) * minutes
+    const phase = ((now / minutes) + seed + index) / 7
+    const trend = Math.sin(phase) * base * 0.0022
+    const drift = Math.cos(phase / 2.6) * base * 0.0013
+    const open = previousClose
+    const close = Math.max(base * 0.2, open + trend + drift)
+    const high = Math.max(open, close) + Math.abs(trend) * 0.35 + base * 0.0008
+    const low = Math.min(open, close) - Math.abs(drift) * 0.35 - base * 0.0008
+    const volume = 100 + Math.abs(Math.sin(phase * 1.3)) * 300
+
+    candles.push({
+      openTime,
+      closeTime: openTime + minutes - 1,
+      open,
+      high,
+      low,
+      close,
+      volume,
+    })
+
+    previousClose = close
+  }
+
+  return candles
+}
+
+const parseCandles = (raw: unknown[]): Candle[] =>
+  raw.map((entry) => {
+    const row = entry as (string | number)[]
+    return {
+      openTime: Number(row[0]),
+      open: Number(row[1]),
+      high: Number(row[2]),
+      low: Number(row[3]),
+      close: Number(row[4]),
+      volume: Number(row[5]),
+      closeTime: Number(row[6]),
+    }
+  })
+
+const fetchLiveCandles = async (symbol: string) => {
+  const attempts = [
+    `/api/binance/api/v3/klines?symbol=${symbol}&interval=1m&limit=180`,
+    `https://data-api.binance.vision/api/v3/klines?symbol=${symbol}&interval=1m&limit=180`,
+  ]
+
+  let lastError = 'unknown live fetch failure'
+
+  for (const url of attempts) {
+    try {
+      const response = await fetch(url)
+      if (!response.ok) {
+        lastError = `HTTP ${response.status}`
+        continue
+      }
+
+      const payload = (await response.json()) as unknown[]
+      return parseCandles(payload)
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : 'network error'
+    }
+  }
+
+  throw new Error(lastError)
+}
+
+const buildSignal = (
+  candles: Candle[],
+  source: SourceKind,
+  sourceDetail: string,
+  instrumentLabel: string,
+  expiry: string,
+): SignalResult => {
+  const stages = computeAnalysis(candles, expiry)
+  const bullish = stages.filter((stage) => stage.bias > 0.08).length
+  const bearish = stages.filter((stage) => stage.bias < -0.08).length
+  const blockers = stages.filter((stage) => stage.status === 'fail').length
+  const softs = stages.filter((stage) => stage.status === 'soft').length
+  let direction: Direction = 'NO TRADE'
+
+  if (blockers <= 1 && bullish >= 5 && bullish - bearish >= 2) {
+    direction = 'CALL'
+  } else if (blockers <= 1 && bearish >= 5 && bearish - bullish >= 2) {
+    direction = 'PUT'
+  }
+
+  const directionalCount = direction === 'CALL' ? bullish : direction === 'PUT' ? bearish : Math.max(bullish, bearish)
+  const agreement = clamp(Math.round(((directionalCount + (8 - blockers) * 0.35 - softs * 0.15) / 8) * 100), 38, 92)
+  const now = Date.now()
+  const expiryMinutes = Number.parseInt(expiry, 10)
+  const signalTime = now
+  const nextDecision = signalTime + Math.max(15, expiryMinutes * 12) * 1000
+  const latest = candles.at(-1)
+  const previous = candles.at(-2)
+  const lastUpdate = latest?.closeTime ?? now
+  const price = latest?.close ?? 0
+  const change = previous ? ((price - previous.close) / previous.close) * 100 : 0
+
+  return {
+    direction,
+    agreement,
+    signalTime: `${formatClock(signalTime)} (local browser time)`,
+    entryWindow: `${Math.max(0, Math.round((nextDecision - now) / 1000))} sec`,
+    source,
+    sourceDetail,
+    lastUpdateLabel: `${formatClock(lastUpdate)} last closed candle`,
+    fetchedAtLabel: `${formatClock(now)} recomputed from latest candles`,
+    marketLabel: instrumentLabel,
+    latestPrice: formatPrice(price),
+    changeLabel: `${change >= 0 ? '+' : ''}${change.toFixed(2)}% vs previous candle`,
+    stages,
+  }
+}
 
 function App() {
+  const [market, setMarket] = useState<MarketMode>('live')
+  const instruments = useMemo(() => (market === 'live' ? LIVE_INSTRUMENTS : OTC_INSTRUMENTS), [market])
+  const [selectedSymbol, setSelectedSymbol] = useState(instruments[0].symbol)
+  const [expiry, setExpiry] = useState('3m')
+  const [signal, setSignal] = useState<SignalResult | null>(null)
+  const [history, setHistory] = useState<HistoryItem[]>([])
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  useEffect(() => {
+    setSelectedSymbol(instruments[0].symbol)
+  }, [instruments])
+
+  const selectedInstrument = instruments.find((instrument) => instrument.symbol === selectedSymbol) ?? instruments[0]
+
+  const recompute = async () => {
+    setLoading(true)
+    setError(null)
+
+    try {
+      let candles: Candle[]
+      let source: SourceKind = 'DEMO/SYNTHETIC'
+      let sourceDetail = 'Synthetic candles are being used for demonstration only; this is not a live forecast.'
+
+      if (market === 'live') {
+        try {
+          candles = await fetchLiveCandles(selectedInstrument.symbol)
+          source = 'LIVE DATA'
+          sourceDetail = 'Fetched from Binance Vision 1m klines and recomputed from the newest closed candles.'
+        } catch (liveError) {
+          candles = makeSyntheticCandles(selectedInstrument.symbol, 180)
+          sourceDetail = `Live fetch failed (${liveError instanceof Error ? liveError.message : 'unknown error'}); switched to synthetic demo candles.`
+          setError(sourceDetail)
+        }
+      } else {
+        candles = makeSyntheticCandles(selectedInstrument.symbol, 180)
+      }
+
+      const nextSignal = buildSignal(candles, source, sourceDetail, selectedInstrument.label, expiry)
+      setSignal(nextSignal)
+      setHistory((previous) => [
+        {
+          stamp: formatClock(Date.now()),
+          asset: selectedInstrument.label,
+          direction: nextSignal.direction,
+          expiry,
+          agreement: `${nextSignal.agreement}%`,
+          source: nextSignal.source,
+        },
+        ...previous,
+      ].slice(0, 6))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    void recompute()
+  }, [selectedSymbol, expiry, market])
+
   return (
     <main className="app">
       <header className="hero">
         <p className="label">CryptoAnalys signal desk</p>
-        <h1>Live сигналы: CALL / PUT / НЕТ СДЕЛКИ</h1>
+        <h1>Прозрачный сигнал по последним свечам</h1>
         <p className="subtitle">
-          Выберите рынок, инструмент и экспирацию. Сервис показывает сигнал и уровень
-          согласованности по 8 этапам анализа. Сделку вы открываете самостоятельно.
+          Интерфейс показывает, откуда взяты данные, когда закрылась последняя свеча и
+          как 8 этапов дали текущий вывод. Если live-путь недоступен, продукт
+          переключается в явный demo/synthetic режим без притворства реальным прогнозом.
         </p>
         <img src={heroImage} alt="CryptoAnalys hero" className="shot" />
       </header>
@@ -37,61 +479,104 @@ function App() {
         <div className="row">
           <label>
             Рынок
-            <select defaultValue="live">
+            <select value={market} onChange={(event) => setMarket(event.target.value as MarketMode)}>
               <option value="live">Live</option>
               <option value="otc">OTC (demo)</option>
             </select>
           </label>
           <label>
             Инструмент
-            <select defaultValue="BTC/USDT">
-              <option>BTC/USDT</option>
-              <option>ETH/USDT</option>
-              <option>SOL/USDT</option>
-              <option>XRP/USDT</option>
-              <option>BNB/USDT</option>
+            <select value={selectedSymbol} onChange={(event) => setSelectedSymbol(event.target.value)}>
+              {instruments.map((instrument) => (
+                <option key={instrument.symbol} value={instrument.symbol}>
+                  {instrument.label}
+                </option>
+              ))}
             </select>
           </label>
           <label>
             Экспирация
-            <select defaultValue="3m">
-              <option>1m</option>
-              <option>2m</option>
-              <option>3m</option>
-              <option>5m</option>
-              <option>15m</option>
+            <select value={expiry} onChange={(event) => setExpiry(event.target.value)}>
+              {EXPIRIES.map((value) => (
+                <option key={value} value={value}>
+                  {value}
+                </option>
+              ))}
             </select>
           </label>
         </div>
-        <button type="button">Получить сигнал</button>
+        <button type="button" onClick={() => void recompute()} disabled={loading}>
+          {loading ? 'Пересчитываем...' : 'Пересчитать сигнал'}
+        </button>
 
-        <article className="signal">
-          <div>
-            <p className="k">Direction</p>
-            <p className="v call">CALL</p>
-          </div>
-          <div>
-            <p className="k">Agreement</p>
-            <p className="v">74%</p>
-          </div>
-          <div>
-            <p className="k">Signal time</p>
-            <p className="v mono">19:12:40 (Asia/Qyzylorda)</p>
-          </div>
-          <div>
-            <p className="k">Entry window</p>
-            <p className="v mono">00:00:22</p>
-          </div>
-        </article>
+        {signal ? (
+          <>
+            <div className={`sourceBanner ${signal.source === 'LIVE DATA' ? 'live' : 'demo'}`}>
+              <strong>{signal.source}</strong>
+              <span>{signal.sourceDetail}</span>
+              <span>{signal.lastUpdateLabel}</span>
+              <span>{signal.fetchedAtLabel}</span>
+            </div>
+
+            <article className="signal">
+              <div>
+                <p className="k">Direction</p>
+                <p className={`v ${signal.direction === 'CALL' ? 'call' : signal.direction === 'PUT' ? 'put' : 'neutral'}`}>
+                  {signal.direction}
+                </p>
+              </div>
+              <div>
+                <p className="k">Agreement</p>
+                <p className="v">{signal.agreement}%</p>
+              </div>
+              <div>
+                <p className="k">Signal time</p>
+                <p className="v mono">{signal.signalTime}</p>
+              </div>
+              <div>
+                <p className="k">Entry window</p>
+                <p className="v mono">{signal.entryWindow}</p>
+              </div>
+              <div>
+                <p className="k">Asset</p>
+                <p className="v mono">{signal.marketLabel}</p>
+              </div>
+              <div>
+                <p className="k">Latest close</p>
+                <p className="v mono">{signal.latestPrice}</p>
+              </div>
+              <div>
+                <p className="k">Last candle change</p>
+                <p className="v mono">{signal.changeLabel}</p>
+              </div>
+              <div>
+                <p className="k">Mode</p>
+                <p className="v mono">{signal.source}</p>
+              </div>
+            </article>
+          </>
+        ) : null}
+
+        {error ? <p className="errorText">{error}</p> : null}
       </section>
 
       <section className="pipeline">
         <h2>8-stage pipeline</h2>
         <ul>
-          {stages.map((stage, idx) => (
-            <li key={stage}>
-              <span>{idx + 1}. {stage}</span>
-              <span className={idx >= 6 ? 'soft' : 'pass'}>{idx >= 6 ? 'soft-pass' : 'pass'}</span>
+          {(signal?.stages ?? STAGE_NAMES.map((name) => ({
+            name,
+            status: 'soft' as StageStatus,
+            bias: 0,
+            detail: 'waiting for calculation',
+          }))).map((stage, idx) => (
+            <li key={stage.name}>
+              <div>
+                <span>{idx + 1}. {stage.name}</span>
+                <small>{stage.detail}</small>
+              </div>
+              <span className={stage.status}>
+                {stage.status}
+              </span>
             </li>
           ))}
         </ul>
@@ -103,15 +588,16 @@ function App() {
       </section>
 
       <section className="history">
-        <h2>История сигналов</h2>
+        <h2>История пересчётов</h2>
         <ul>
           {history.map((item) => (
-            <li key={`${item.asset}-${item.direction}-${item.expiry}`}>
+            <li key={`${item.stamp}-${item.asset}-${item.expiry}`}>
+              <span>{item.stamp}</span>
               <span>{item.asset}</span>
               <span>{item.direction}</span>
               <span>{item.expiry}</span>
-              <span>{item.confidence}</span>
-              <span>{item.outcome}</span>
+              <span>{item.agreement}</span>
+              <span>{item.source}</span>
             </li>
           ))}
         </ul>
@@ -119,8 +605,10 @@ function App() {
 
       <footer className="foot">
         <p>
-          Дисклеймер: agreement показывает согласованность этапов, а не гарантированную
-          вероятность выигрыша. Это не финансовая рекомендация.
+          Agreement показывает согласованность текущих фильтров, а не вероятность выигрыша.
+        </p>
+        <p>
+          Live mode использует последние 1m-свечи Binance Vision. OTC mode всегда synthetic demo.
         </p>
         <p>Сервис не запрашивает логин и пароль от брокера.</p>
       </footer>

@@ -75,6 +75,31 @@ button {
   cursor: pointer;
 }
 
+button:disabled {
+  opacity: 0.7;
+  cursor: wait;
+}
+
+.sourceBanner {
+  margin-top: 14px;
+  display: grid;
+  gap: 6px;
+  border-radius: 12px;
+  padding: 12px;
+  border: 1px solid #2d4467;
+  background: #0c1524;
+}
+
+.sourceBanner.live {
+  border-color: rgba(62, 211, 163, 0.45);
+  background: rgba(19, 52, 45, 0.45);
+}
+
+.sourceBanner.demo {
+  border-color: rgba(255, 209, 102, 0.45);
+  background: rgba(74, 54, 18, 0.35);
+}
+
 .signal {
   margin-top: 14px;
   display: grid;
@@ -96,6 +121,14 @@ button {
 
 .call {
   color: #3ed3a3;
+}
+
+.put {
+  color: #ff9a62;
+}
+
+.neutral {
+  color: #ffd166;
 }
 
 .mono {
@@ -120,8 +153,14 @@ button {
 }
 
 .history li {
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(6, 1fr);
   font-size: 14px;
+}
+
+.pipeline li small {
+  display: block;
+  margin-top: 4px;
+  color: #8ca3bf;
 }
 
 .pass {
@@ -148,6 +187,11 @@ button {
 .foot p {
   margin: 6px 0;
   color: #9bb0c8;
+}
+
+.errorText {
+  color: #ffd166;
+  margin: 12px 0 0;
 }
 
 @media (max-width: 760px) {
