@@ -1,0 +1,160 @@
+.app {
+  max-width: 980px;
+  margin: 0 auto;
+  padding: 32px 20px 48px;
+  color: #e5edf8;
+  font-family: Inter, Segoe UI, Arial, sans-serif;
+}
+
+.hero {
+  margin-bottom: 24px;
+}
+
+.label {
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: #7bb2ff;
+  font-size: 12px;
+}
+
+h1 {
+  font-size: 34px;
+  margin: 8px 0 12px;
+}
+
+.subtitle {
+  color: #9bb0c8;
+  max-width: 760px;
+}
+
+.shot {
+  width: 100%;
+  border-radius: 16px;
+  margin-top: 18px;
+  border: 1px solid #22314a;
+}
+
+.panel,
+.pipeline,
+.history,
+.foot {
+  background: #111a29;
+  border: 1px solid #24344f;
+  border-radius: 14px;
+  padding: 16px;
+  margin-top: 16px;
+}
+
+.row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(160px, 1fr));
+  gap: 12px;
+}
+
+label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: #9bb0c8;
+  font-size: 14px;
+}
+
+select,
+button {
+  background: #0b1220;
+  color: #e5edf8;
+  border: 1px solid #2d4467;
+  border-radius: 10px;
+  padding: 10px;
+}
+
+button {
+  margin-top: 12px;
+  background: #1d6df2;
+  border-color: #1d6df2;
+  cursor: pointer;
+}
+
+.signal {
+  margin-top: 14px;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(130px, 1fr));
+  gap: 10px;
+}
+
+.k {
+  margin: 0;
+  color: #8ca3bf;
+  font-size: 12px;
+}
+
+.v {
+  margin: 2px 0 0;
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.call {
+  color: #3ed3a3;
+}
+
+.mono {
+  font-family: Consolas, monospace;
+  font-size: 15px;
+}
+
+.pipeline ul,
+.history ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.pipeline li,
+.history li {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid #1e2d45;
+}
+
+.history li {
+  grid-template-columns: repeat(5, 1fr);
+  font-size: 14px;
+}
+
+.pass {
+  color: #3ed3a3;
+}
+
+.soft {
+  color: #ffd166;
+}
+
+.gallery {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.gallery img {
+  width: 100%;
+  border-radius: 12px;
+  border: 1px solid #24344f;
+}
+
+.foot p {
+  margin: 6px 0;
+  color: #9bb0c8;
+}
+
+@media (max-width: 760px) {
+  .row,
+  .signal,
+  .gallery,
+  .history li {
+    grid-template-columns: 1fr;
+  }
+}
