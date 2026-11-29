@@ -5,13 +5,21 @@ import signalImage from './assets/site-signal.png'
 import profileImage from './assets/site-profile.png'
 
 type MarketMode = 'live' | 'otc'
+type AppLanguage = 'ru' | 'en'
+type SignalMode = 'strict' | 'light'
+type ProfileSettings = {
+  language: AppLanguage
+  timezone: string
+  extraDelaySec: number
+  showPercentages: boolean
+}
 type Direction = 'CALL' | 'PUT' | 'NO TRADE'
 type StageLean = 'CALL' | 'PUT' | 'NEUTRAL'
 type SourceKind = 'LIVE DATA' | 'DEMO/SYNTHETIC' | 'LIVE UNAVAILABLE'
 type StageStatus = 'pass' | 'soft' | 'fail'
 type ForecastOutcome = 'pending' | 'win' | 'loss' | 'skip'
 
-type FeedKind = 'binance' | 'yahoo'
+type FeedKind = 'binance' | 'yahoo' | 'synthetic'
 
 type Instrument = {
   label: string
@@ -91,6 +99,8 @@ type GoldForecast = {
   resolveAt: number
   entryPrice: number
   entrySource: SourceKind
+  evalMode: 'binance' | 'yahoo' | 'otc-unscored'
+  evalSymbol: string
   outcome: ForecastOutcome
   exitPrice?: number
   evaluatedAt?: number
@@ -110,23 +120,99 @@ const LIVE_INSTRUMENTS: Instrument[] = [
 ]
 
 const OTC_INSTRUMENTS: Instrument[] = [
-  { label: 'Gold OTC', symbol: 'XAUUSD_OTC', sourceNote: 'Synthetic OTC demo candles', feed: 'binance' },
-  { label: 'EUR/USD OTC', symbol: 'EURUSD_OTC', sourceNote: 'Synthetic OTC demo candles', feed: 'binance' },
-  { label: 'GBP/USD OTC', symbol: 'GBPUSD_OTC', sourceNote: 'Synthetic OTC demo candles', feed: 'binance' },
-  { label: 'USD/JPY OTC', symbol: 'USDJPY_OTC', sourceNote: 'Synthetic OTC demo candles', feed: 'binance' },
-  { label: 'AUD/CAD OTC', symbol: 'AUDCAD_OTC', sourceNote: 'Synthetic OTC demo candles', feed: 'binance' },
+  { label: 'Gold OTC', symbol: 'XAUUSD_OTC', sourceNote: 'Synthetic OTC demo candles', feed: 'synthetic' },
+  { label: 'EUR/USD OTC', symbol: 'EURUSD_OTC', sourceNote: 'Synthetic OTC demo candles', feed: 'synthetic' },
+  { label: 'GBP/USD OTC', symbol: 'GBPUSD_OTC', sourceNote: 'Synthetic OTC demo candles', feed: 'synthetic' },
+  { label: 'USD/JPY OTC', symbol: 'USDJPY_OTC', sourceNote: 'Synthetic OTC demo candles', feed: 'synthetic' },
+  { label: 'AUD/CAD OTC', symbol: 'AUDCAD_OTC', sourceNote: 'Synthetic OTC demo candles', feed: 'synthetic' },
 ]
 
 const EXPIRIES = ['1m', '2m', '3m', '5m', '15m']
+
+const PROFILE_KEY = 'cryptoanalys.profile.v1'
+const DEFAULT_PROFILE: ProfileSettings = {
+  language: 'ru',
+  timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+  extraDelaySec: 0,
+  showPercentages: true,
+}
+
+const TIMEZONE_OPTIONS = [
+  'Asia/Qyzylorda',
+  'Asia/Almaty',
+  'Europe/Moscow',
+  'Europe/Berlin',
+  'UTC',
+  'America/New_York',
+]
+
+const loadProfile = (): ProfileSettings => {
+  try {
+    const raw = localStorage.getItem(PROFILE_KEY)
+    if (!raw) return { ...DEFAULT_PROFILE }
+    const parsed = JSON.parse(raw) as Partial<ProfileSettings>
+    return {
+      language: parsed.language === 'en' ? 'en' : 'ru',
+      timezone: typeof parsed.timezone === 'string' && parsed.timezone ? parsed.timezone : DEFAULT_PROFILE.timezone,
+      extraDelaySec: Number.isFinite(Number(parsed.extraDelaySec)) ? Math.max(0, Math.min(300, Number(parsed.extraDelaySec))) : 0,
+      showPercentages: parsed.showPercentages !== false,
+    }
+  } catch {
+    return { ...DEFAULT_PROFILE }
+  }
+}
+
+const saveProfile = (profile: ProfileSettings) => {
+  localStorage.setItem(PROFILE_KEY, JSON.stringify(profile))
+}
+
+const copy = (language: AppLanguage) =>
+  language === 'en'
+    ? {
+        title: 'Transparent signals from latest candles',
+        subtitle: 'Source, last closed candle, and the 8-stage confluence are always visible. Live failures stay LIVE UNAVAILABLE — no silent synthetic swap.',
+        market: 'Market',
+        instrument: 'Instrument',
+        expiry: 'Expiry',
+        recompute: 'Get signal',
+        recomputing: 'Computing...',
+        profile: 'Profile',
+        language: 'Language',
+        timezone: 'Timezone',
+        delay: 'Extra delay (sec)',
+        showPct: 'Show agreement %',
+        signalTime: 'Signal time',
+        entryWindow: 'Expiry window',
+        history: 'Recompute history',
+        pipeline: '8-stage pipeline',
+      }
+    : {
+        title: 'Прозрачный сигнал по последним свечам',
+        subtitle: 'Источник, последняя закрытая свеча и 8 этапов всегда на виду. Сбой live → LIVE UNAVAILABLE без тихой подмены synthetic.',
+        market: 'Рынок',
+        instrument: 'Инструмент',
+        expiry: 'Экспирация',
+        recompute: 'Получить сигнал',
+        recomputing: 'Считаем...',
+        profile: 'Профиль',
+        language: 'Язык',
+        timezone: 'Таймзона',
+        delay: 'Extra delay (сек)',
+        showPct: 'Показывать agreement %',
+        signalTime: 'Время сигнала',
+        entryWindow: 'Окно экспирации',
+        history: 'История пересчётов',
+        pipeline: '8-stage pipeline',
+      }
+
 const STAGE_NAMES = ['Wavelet', 'MAD', 'Kalman', 'PACF', 'EWMA', 'GARCH(1,1)', 'CUSUM', 'MTF']
 const LIVE_CANDLE_TARGET = 1500
 const LIVE_CANDLE_PAGE = 1000
 const MONITOR_INTERVAL_MS = 45_000
 const MONITOR_COOLDOWN_MS = 120_000
-const STANDARD_MIN_AGREEMENT = 70
-const PRECISION_MIN_AGREEMENT = 80
+const LIGHT_MIN_AGREEMENT = 58
+const STRICT_MIN_AGREEMENT = 80
 const GOLD_TRACK_KEY = 'cryptoanalys.goldForecasts.v1'
-const GOLD_EVAL_SYMBOL = 'GC=F'
 const GOLD_SYMBOLS = new Set(['GC=F', 'PAXGUSDT', 'XAUUSD_OTC'])
 
 const mean = (values: number[]) =>
@@ -140,6 +226,20 @@ const formatClock = (timestamp: number) =>
     minute: '2-digit',
     second: '2-digit',
   })
+
+const formatInTimezone = (timestamp: number, timeZone: string) => {
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      timeZone,
+      timeZoneName: 'short',
+    }).format(new Date(timestamp))
+  } catch {
+    return `${formatClock(timestamp)} (local)`
+  }
+}
 
 const formatPrice = (price: number) =>
   price >= 100 ? price.toFixed(2) : price >= 1 ? price.toFixed(4) : price.toFixed(6)
@@ -268,7 +368,7 @@ const stageStatusFromBias = (bias: number, hardThreshold = 0.22): StageStatus =>
   return 'fail'
 }
 
-const stageLeanFromBias = (bias: number, neutralThreshold = 0.08): StageLean => {
+const stageLeanFromBias = (bias: number, neutralThreshold = 0.012): StageLean => {
   if (Math.abs(bias) < neutralThreshold) {
     return 'NEUTRAL'
   }
@@ -291,7 +391,7 @@ const computeAnalysis = (candles: Candle[], expiry: string): StageResult[] => {
     ) || 0
   const latestReturn = recentReturns.at(-1) ?? 0
 
-  const waveletBias = clamp((shortMean - longMean) / (lastClose || 1) * 55, -1, 1)
+  const waveletBias = clamp((shortMean - longMean) / (lastClose || 1) * 220, -1, 1)
 
   let filtered = closes[0] ?? 0
   let velocity = 0
@@ -301,7 +401,7 @@ const computeAnalysis = (candles: Candle[], expiry: string): StageResult[] => {
     filtered = prediction + 0.22 * innovation
     velocity = velocity + 0.08 * innovation
   }
-  const kalmanBias = clamp((lastClose - filtered) / (lastClose || 1) * 85 + velocity / (lastClose || 1) * 240, -1, 1)
+  const kalmanBias = clamp((lastClose - filtered) / (lastClose || 1) * 180 + velocity / (lastClose || 1) * 400, -1, 1)
 
   const lag1 = returns.slice(-18)
   const lag3 = returns.slice(-24)
@@ -359,16 +459,16 @@ const computeAnalysis = (candles: Candle[], expiry: string): StageResult[] => {
   // Hard MTF: only confirm when micro and higher TF share direction; otherwise veto-ish soft/fail.
   const mtfAligned = Math.sign(microTrend || 0) !== 0 && Math.sign(microTrend) === Math.sign(higherTrend)
   const mtfBias = mtfAligned
-    ? clamp(Math.sign(microTrend) * Math.min(1, (Math.abs(microTrend) + Math.abs(higherTrend)) * 40), -1, 1)
-    : 0
+    ? clamp(Math.sign(microTrend) * Math.min(1, (Math.abs(microTrend) + Math.abs(higherTrend)) * 90), -1, 1)
+    : clamp(Math.sign(microTrend || higherTrend || 0) * 0.05, -1, 1)
 
   return [
     {
       name: STAGE_NAMES[0],
-      status: stageStatusFromBias(waveletBias),
-      lean: stageLeanFromBias(waveletBias),
+      status: stageStatusFromBias(waveletBias, 0.05),
+      lean: stageLeanFromBias(waveletBias, 0.01),
       bias: waveletBias,
-      detail: `multiscale slope ${waveletBias > 0 ? 'up' : 'down'} (${(waveletBias * 100).toFixed(0)})`,
+      detail: `multiscale slope ${waveletBias > 0 ? 'up' : waveletBias < 0 ? 'down' : 'flat'} (${(waveletBias * 100).toFixed(1)})`,
     },
     {
       name: STAGE_NAMES[1],
@@ -379,17 +479,17 @@ const computeAnalysis = (candles: Candle[], expiry: string): StageResult[] => {
     },
     {
       name: STAGE_NAMES[2],
-      status: stageStatusFromBias(kalmanBias),
-      lean: stageLeanFromBias(kalmanBias),
+      status: stageStatusFromBias(kalmanBias, 0.05),
+      lean: stageLeanFromBias(kalmanBias, 0.01),
       bias: kalmanBias,
-      detail: `filtered trend ${kalmanBias > 0 ? 'above' : 'below'} baseline`,
+      detail: `filtered trend ${kalmanBias > 0 ? 'above' : kalmanBias < 0 ? 'below' : 'flat'} baseline`,
     },
     {
       name: STAGE_NAMES[3],
-      status: stageStatusFromBias(pacfBias),
-      lean: stageLeanFromBias(pacfBias),
+      status: stageStatusFromBias(pacfBias, 0.05),
+      lean: stageLeanFromBias(pacfBias, 0.01),
       bias: pacfBias,
-      detail: `return structure lag mix ${pacfBias > 0 ? 'supports upside' : 'leans downside'}`,
+      detail: `return structure lag mix ${pacfBias > 0 ? 'supports upside' : pacfBias < 0 ? 'leans downside' : 'unclear'}`,
     },
     {
       name: STAGE_NAMES[4],
@@ -414,8 +514,8 @@ const computeAnalysis = (candles: Candle[], expiry: string): StageResult[] => {
     },
     {
       name: STAGE_NAMES[7],
-      status: mtfAligned ? stageStatusFromBias(mtfBias) : 'fail',
-      lean: mtfAligned ? stageLeanFromBias(mtfBias) : 'NEUTRAL',
+      status: mtfAligned ? stageStatusFromBias(mtfBias, 0.05) : 'fail',
+      lean: mtfAligned ? stageLeanFromBias(mtfBias, 0.01) : 'NEUTRAL',
       bias: mtfBias,
       detail: mtfAligned
         ? `hard MTF confirm ${mtfBias > 0 ? 'up' : 'down'}`
@@ -568,9 +668,11 @@ const fetchYahooCandles = async (yahooSymbol: string, target = LIVE_CANDLE_TARGE
 
 const fetchLiveCandlePage = async (symbol: string, limit: number, endTime?: number) => {
   const endParam = endTime == null ? '' : `&endTime=${endTime}`
+  // Binance Vision sends Access-Control-Allow-Origin: *, so direct browser fetch is preferred;
+  // same-origin proxy remains as a publish/dev helper.
   const attempts = [
-    `/api/binance/api/v3/klines?symbol=${symbol}&interval=1m&limit=${limit}${endParam}`,
     `https://data-api.binance.vision/api/v3/klines?symbol=${symbol}&interval=1m&limit=${limit}${endParam}`,
+    `/api/binance/api/v3/klines?symbol=${symbol}&interval=1m&limit=${limit}${endParam}`,
   ]
 
   let lastError = 'unknown live fetch failure'
@@ -637,8 +739,37 @@ const loadGoldForecasts = (): GoldForecast[] => {
     if (!raw) {
       return []
     }
-    const parsed = JSON.parse(raw) as GoldForecast[]
-    return Array.isArray(parsed) ? parsed : []
+    const parsed = JSON.parse(raw) as Array<Partial<GoldForecast>>
+    if (!Array.isArray(parsed)) return []
+    return parsed.map((item) => {
+      const symbol = String(item.symbol || '')
+      const evalMode =
+        item.evalMode === 'binance' || item.evalMode === 'yahoo' || item.evalMode === 'otc-unscored'
+          ? item.evalMode
+          : symbol === 'PAXGUSDT'
+            ? 'binance'
+            : symbol === 'XAUUSD_OTC'
+              ? 'otc-unscored'
+              : 'yahoo'
+      return {
+        id: String(item.id || `${symbol}-${item.createdAt}`),
+        asset: String(item.asset || symbol),
+        symbol,
+        direction: item.direction === 'PUT' ? 'PUT' : 'CALL',
+        expiry: String(item.expiry || '3m'),
+        expiryMinutes: Number(item.expiryMinutes || 3),
+        createdAt: Number(item.createdAt || Date.now()),
+        resolveAt: Number(item.resolveAt || Date.now()),
+        entryPrice: Number(item.entryPrice || 0),
+        entrySource: (item.entrySource as SourceKind) || 'DEMO/SYNTHETIC',
+        evalMode,
+        evalSymbol: String(item.evalSymbol || (evalMode === 'binance' ? 'PAXGUSDT' : evalMode === 'yahoo' ? 'GC=F' : 'XAUUSD_OTC')),
+        outcome: evalMode === 'otc-unscored' ? 'skip' : ((item.outcome as ForecastOutcome) || 'pending'),
+        exitPrice: item.exitPrice,
+        evaluatedAt: item.evaluatedAt,
+        note: String(item.note || ''),
+      } satisfies GoldForecast
+    })
   } catch {
     return []
   }
@@ -702,9 +833,10 @@ const scoreForecast = (
     outcome: won ? 'win' : 'loss',
     exitPrice,
     evaluatedAt: Date.now(),
-    note: forecast.symbol === 'XAUUSD_OTC'
-      ? 'OTC gold signal scored against live Yahoo GC=F after expiry.'
-      : 'Live gold signal scored against later Yahoo GC=F candle after expiry.',
+    note:
+      forecast.evalMode === 'binance'
+        ? 'PAXG live signal scored against later Binance PAXGUSDT candle after expiry.'
+        : 'GC=F live signal scored against later Yahoo GC=F candle after expiry.',
   }
 }
 
@@ -714,7 +846,8 @@ const buildSignal = (
   sourceDetail: string,
   instrumentLabel: string,
   expiry: string,
-  precisionMode: boolean,
+  signalMode: SignalMode,
+  profile: ProfileSettings,
 ): SignalResult => {
   const stages = computeAnalysis(candles, expiry)
   const filters = evaluateEntryFilters(candles, expiry)
@@ -733,7 +866,7 @@ const buildSignal = (
   const contextClear = filters.volBandOk && filters.spikeOk && filters.slopeOk && filters.chopOk && filters.mtfHardOk
   let direction: Direction = 'NO TRADE'
 
-  if (precisionMode) {
+  if (signalMode === 'strict') {
     const coreCall = wavelet?.lean === 'CALL' && kalman?.lean === 'CALL' && mtf?.lean === 'CALL'
     const corePut = wavelet?.lean === 'PUT' && kalman?.lean === 'PUT' && mtf?.lean === 'PUT'
     const strongCall =
@@ -760,34 +893,57 @@ const buildSignal = (
     } else if (strongPut) {
       direction = 'PUT'
     }
-  } else if (contextClear && blockers <= 1 && !criticalFail && leanCall >= 4 && leanCall - leanPut >= 2 && mtf?.lean === 'CALL') {
-    direction = 'CALL'
-  } else if (contextClear && blockers <= 1 && !criticalFail && leanPut >= 4 && leanPut - leanCall >= 2 && mtf?.lean === 'PUT') {
-    direction = 'PUT'
+  } else {
+    // Light mode: more CALL/PUT, still blocks hard critical fails and extreme context breaks.
+    const lightContextOk = filters.spikeOk && filters.volBandOk
+    if (
+      lightContextOk &&
+      !criticalFail &&
+      blockers <= 2 &&
+      leanCall >= 2 &&
+      leanCall > leanPut &&
+      (wavelet?.lean === 'CALL' || kalman?.lean === 'CALL' || mtf?.lean === 'CALL')
+    ) {
+      direction = 'CALL'
+    } else if (
+      lightContextOk &&
+      !criticalFail &&
+      blockers <= 2 &&
+      leanPut >= 2 &&
+      leanPut > leanCall &&
+      (wavelet?.lean === 'PUT' || kalman?.lean === 'PUT' || mtf?.lean === 'PUT')
+    ) {
+      direction = 'PUT'
+    }
   }
 
   const directionalCount = direction === 'CALL' ? Math.max(bullish, leanCall) : direction === 'PUT' ? Math.max(bearish, leanPut) : Math.max(bullish, bearish, leanCall, leanPut)
   const rawAgreement = ((directionalCount * 0.5 + (contextClear ? 2.5 : 0) + (8 - blockers) * 0.25 - softs * 0.25) / 8) * 100
   const agreement = clamp(Math.round(rawAgreement), 35, 96)
+  const minAgreement = signalMode === 'strict' ? STRICT_MIN_AGREEMENT : LIGHT_MIN_AGREEMENT
 
-  if (precisionMode && direction !== 'NO TRADE' && (agreement < PRECISION_MIN_AGREEMENT || !contextClear || criticalFail || blockers > 0 || softs > 0)) {
+  if (direction !== 'NO TRADE' && agreement < minAgreement) {
+    direction = 'NO TRADE'
+  }
+  if (signalMode === 'strict' && direction !== 'NO TRADE' && (!contextClear || criticalFail || blockers > 0 || softs > 0)) {
     direction = 'NO TRADE'
   }
   const now = Date.now()
   const expiryMinutes = Number.parseInt(expiry, 10)
-  const signalTime = now
-  const nextDecision = signalTime + Math.max(15, expiryMinutes * 12) * 1000
+  const signalAt = now + profile.extraDelaySec * 1000
+  const resolveAt = signalAt + expiryMinutes * 60_000
   const latest = candles.at(-1)
   const previous = candles.at(-2)
   const lastUpdate = latest?.closeTime ?? now
   const price = latest?.close ?? 0
   const change = previous ? ((price - previous.close) / previous.close) * 100 : 0
+  const entryWindowSec = Math.max(0, Math.round((resolveAt - now) / 1000))
 
   return {
     direction,
     agreement,
-    signalTime: `${formatClock(signalTime)} (local browser time)`,
-    entryWindow: `${Math.max(0, Math.round((nextDecision - now) / 1000))} sec`,
+    signalTime: `${formatInTimezone(signalAt, profile.timezone)} (+${profile.extraDelaySec}s delay)`,
+    entryWindow: `${entryWindowSec} sec (${expiryMinutes}m expiry)`,
     source,
     sourceDetail,
     lastUpdateLabel: `${formatClock(lastUpdate)} last closed candle`,
@@ -798,7 +954,7 @@ const buildSignal = (
     latestPrice: formatPrice(price),
     changeLabel: `${change >= 0 ? '+' : ''}${change.toFixed(2)}% vs previous candle`,
     stages,
-    createdAt: signalTime,
+    createdAt: signalAt,
     expiryMinutes,
     entryPrice: price,
   }
@@ -808,7 +964,7 @@ const buildSignal = (
 const signalFingerprint = (signal: SignalResult, symbol: string, expiryValue: string) =>
   `${symbol}|${expiryValue}|${signal.direction}|${signal.source}|${signal.agreement}`
 
-const isHighQualitySignal = (signal: SignalResult, precisionMode: boolean) => {
+const isHighQualitySignal = (signal: SignalResult, signalMode: SignalMode) => {
   if (signal.direction !== 'CALL' && signal.direction !== 'PUT') {
     return false
   }
@@ -816,7 +972,7 @@ const isHighQualitySignal = (signal: SignalResult, precisionMode: boolean) => {
     return false
   }
 
-  const minAgreement = precisionMode ? PRECISION_MIN_AGREEMENT : STANDARD_MIN_AGREEMENT
+  const minAgreement = signalMode === 'strict' ? STRICT_MIN_AGREEMENT : LIGHT_MIN_AGREEMENT
   if (signal.agreement < minAgreement) {
     return false
   }
@@ -836,12 +992,12 @@ const isHighQualitySignal = (signal: SignalResult, precisionMode: boolean) => {
     (signal.direction === 'CALL' && mtf?.lean === 'CALL') ||
     (signal.direction === 'PUT' && mtf?.lean === 'PUT')
 
-  if (precisionMode) {
+  if (signalMode === 'strict') {
     const filtersClear = !signal.filterSummary.startsWith('filters blocked')
     return !criticalFail && fails.length === 0 && softs.length === 0 && leanMajority && mtfAligned && filtersClear
   }
 
-  return fails.length <= 1 && !criticalFail
+  return fails.length <= 2 && !criticalFail && signal.agreement >= LIGHT_MIN_AGREEMENT
 }
 
 function App() {
@@ -855,7 +1011,8 @@ function App() {
   const [error, setError] = useState<string | null>(null)
   const [goldForecasts, setGoldForecasts] = useState<GoldForecast[]>(() => loadGoldForecasts())
   const [resolverNote, setResolverNote] = useState('Waiting for gold signals to expire.')
-  const [precisionMode, setPrecisionMode] = useState(true)
+  const [profile, setProfile] = useState<ProfileSettings>(() => loadProfile())
+  const [signalMode, setSignalMode] = useState<SignalMode>('strict')
   const [compactDocked, setCompactDocked] = useState(false)
   const [pipSupported] = useState(() => typeof window !== 'undefined' && 'documentPictureInPicture' in window)
   const [pipActive, setPipActive] = useState(false)
@@ -869,7 +1026,7 @@ function App() {
   const lastNotifyKeyRef = useRef('')
   const lastNotifyAtRef = useRef(0)
   const autoMonitorRef = useRef(false)
-  const precisionModeRef = useRef(true)
+  const signalModeRef = useRef<SignalMode>('strict')
   const pipWindowRef = useRef<Window | null>(null)
   const signalRef = useRef<SignalResult | null>(null)
   const selectedSymbolRef = useRef(selectedSymbol)
@@ -877,17 +1034,24 @@ function App() {
   const marketRef = useRef(market)
 
   useEffect(() => {
-    setSelectedSymbol(instruments[0].symbol)
-  }, [instruments])
+    if (!instruments.some((item) => item.symbol === selectedSymbol)) {
+      setSelectedSymbol(instruments[0].symbol)
+    }
+  }, [instruments, selectedSymbol])
 
   useEffect(() => {
     saveGoldForecasts(goldForecasts)
   }, [goldForecasts])
 
+  useEffect(() => {
+    saveProfile(profile)
+  }, [profile])
+
   const selectedInstrument = instruments.find((instrument) => instrument.symbol === selectedSymbol) ?? instruments[0]
+  const t = copy(profile.language)
 
   autoMonitorRef.current = autoMonitor
-  precisionModeRef.current = precisionMode
+  signalModeRef.current = signalMode
   signalRef.current = signal
   selectedSymbolRef.current = selectedSymbol
   expiryRef.current = expiry
@@ -929,6 +1093,14 @@ function App() {
 
     const createdAt = nextSignal.createdAt
     const resolveAt = createdAt + nextSignal.expiryMinutes * 60_000
+    const evalMode =
+      instrument.symbol === 'XAUUSD_OTC'
+        ? 'otc-unscored'
+        : instrument.symbol === 'PAXGUSDT'
+          ? 'binance'
+          : 'yahoo'
+    const evalSymbol =
+      evalMode === 'binance' ? 'PAXGUSDT' : evalMode === 'yahoo' ? 'GC=F' : 'XAUUSD_OTC'
     const forecast: GoldForecast = {
       id: `${instrument.symbol}-${createdAt}-${nextSignal.direction}-${expiryValue}`,
       asset: instrument.label,
@@ -940,10 +1112,15 @@ function App() {
       resolveAt,
       entryPrice: nextSignal.entryPrice,
       entrySource: nextSignal.source,
-      outcome: 'pending',
-      note: instrument.symbol === 'XAUUSD_OTC'
-        ? 'Pending: OTC gold will be scored against live Yahoo GC=F after expiry when candles are available.'
-        : 'Pending: live gold will be scored against later Yahoo GC=F candles after expiry.',
+      evalMode,
+      evalSymbol,
+      outcome: evalMode === 'otc-unscored' ? 'skip' : 'pending',
+      note:
+        evalMode === 'otc-unscored'
+          ? 'OTC gold is demo/synthetic and is not auto-scored against live GC=F (excluded from pass-rate).'
+          : evalMode === 'binance'
+            ? 'Pending: PAXG live signal will be scored against later Binance PAXGUSDT candles after expiry.'
+            : 'Pending: GC=F live signal will be scored against later Yahoo GC=F candles after expiry.',
     }
 
     setGoldForecasts((previous) => {
@@ -985,7 +1162,7 @@ function App() {
     if (!autoMonitorRef.current) {
       return
     }
-    if (!isHighQualitySignal(nextSignal, precisionModeRef.current)) {
+    if (!isHighQualitySignal(nextSignal, signalModeRef.current)) {
       setMonitorStatus(`Monitoring ${instrument.label}: no precision-quality CALL/PUT yet (${nextSignal.direction}, ${nextSignal.agreement}%).`)
       return
     }
@@ -1109,6 +1286,26 @@ function App() {
     requestIdRef.current = requestId
     setLoading(true)
     setError(null)
+    // Clear previous instrument stages immediately so UI cannot look "stuck" on old leans.
+    setSignal((previous) =>
+      previous && previous.marketLabel === selectedInstrument.label
+        ? previous
+        : previous
+          ? {
+              ...previous,
+              marketLabel: selectedInstrument.label,
+              stages: STAGE_NAMES.map((name) => ({
+                name,
+                status: 'soft' as StageStatus,
+                lean: 'NEUTRAL' as StageLean,
+                bias: 0,
+                detail: 'recomputing for new selection...',
+              })),
+              filterSummary: 'recomputing...',
+              direction: 'NO TRADE',
+            }
+          : previous,
+    )
 
     try {
       let candles: Candle[]
@@ -1165,7 +1362,7 @@ function App() {
         return
       }
 
-      const nextSignal = buildSignal(candles, source, sourceDetail, selectedInstrument.label, expiry, precisionMode)
+      const nextSignal = buildSignal(candles, source, sourceDetail, selectedInstrument.label, expiry, signalMode, profile)
       setSignal(nextSignal)
       trackGoldSignal(nextSignal, selectedInstrument, expiry)
       maybeNotifyHighQuality(nextSignal, selectedInstrument, expiry)
@@ -1189,7 +1386,7 @@ function App() {
 
   useEffect(() => {
     void recompute()
-  }, [selectedSymbol, expiry, market])
+  }, [selectedSymbol, expiry, market, signalMode, profile.language, profile.timezone, profile.extraDelaySec, profile.showPercentages])
 
   const goldForecastsRef = useRef(goldForecasts)
   goldForecastsRef.current = goldForecasts
@@ -1201,22 +1398,45 @@ function App() {
       if (!pending.length) {
         setResolverNote(current.some((item) => item.outcome === 'pending')
           ? 'Gold forecasts pending until their expiry windows close.'
-          : 'No pending gold forecasts to resolve.')
+          : 'No pending gold forecasts to resolve (OTC gold stays unscored).')
         return
       }
 
       try {
-        const candles = await fetchYahooCandles(GOLD_EVAL_SYMBOL, LIVE_CANDLE_PAGE)
+        const needYahoo = pending.some((item) => item.evalMode === 'yahoo')
+        const needBinance = pending.some((item) => item.evalMode === 'binance')
+        const yahooCandles = needYahoo ? await fetchYahooCandles('GC=F', LIVE_CANDLE_PAGE) : []
+        const paxgCandles = needBinance ? await fetchLiveCandles('PAXGUSDT', LIVE_CANDLE_PAGE) : []
+
         setGoldForecasts((previous) =>
           previous.map((item) => {
             if (item.outcome !== 'pending' || Date.now() < item.resolveAt) {
               return item
             }
+            if (item.evalMode === 'otc-unscored') {
+              return {
+                ...item,
+                outcome: 'skip',
+                evaluatedAt: Date.now(),
+                note: 'OTC gold is demo/synthetic and is not auto-scored against live GC=F.',
+              }
+            }
+            const candles = item.evalMode === 'binance' ? paxgCandles : yahooCandles
             const scored = scoreForecast(item, candles)
-            return { ...item, ...scored }
+            return {
+              ...item,
+              ...scored,
+              note:
+                scored.note ||
+                (item.evalMode === 'binance'
+                  ? 'Scored against Binance PAXGUSDT after expiry.'
+                  : 'Scored against Yahoo GC=F after expiry.'),
+            }
           }),
         )
-        setResolverNote(`Resolved ${pending.length} gold forecast(s) against live Yahoo ${GOLD_EVAL_SYMBOL} candles.`)
+        setResolverNote(
+          `Resolved ${pending.length} gold forecast(s) against own live feeds (PAXG→Binance, GC=F→Yahoo; OTC unscored).`,
+        )
       } catch (resolveError) {
         setResolverNote(
           `Could not resolve gold forecasts yet (${resolveError instanceof Error ? resolveError.message : 'unknown error'}).`,
@@ -1240,42 +1460,42 @@ function App() {
     if (!autoMonitor) {
       return
     }
-
-    const tick = () => {
+    // Interval only — selection/profile changes are handled by the primary recompute effect.
+    const timer = window.setInterval(() => {
       void recompute()
-    }
-
-    // Immediate refresh when monitor is enabled, then periodic background recompute.
-    tick()
-    const timer = window.setInterval(tick, MONITOR_INTERVAL_MS)
+    }, MONITOR_INTERVAL_MS)
     return () => window.clearInterval(timer)
-  }, [autoMonitor, selectedSymbol, expiry, market, precisionMode])
+  }, [autoMonitor])
 
   return (
     <main className="app">
       {toast ? <div className="toastBanner" role="status">{toast}</div> : null}
       <header className="hero">
         <p className="label">CryptoAnalys signal desk</p>
-        <h1>Прозрачный сигнал по последним свечам</h1>
-        <p className="subtitle">
-          Интерфейс показывает, откуда взяты данные, когда закрылась последняя свеча и
-          как 8 этапов дали текущий вывод. Если live-путь недоступен, продукт
-          переключается в явный demo/synthetic режим без притворства реальным прогнозом.
-        </p>
+        <h1>{t.title}</h1>
+        <p className="subtitle">{t.subtitle}</p>
         <img src={heroImage} alt="CryptoAnalys hero" className="shot" />
       </header>
 
       <section className="panel">
         <div className="row">
           <label>
-            Рынок
-            <select value={market} onChange={(event) => setMarket(event.target.value as MarketMode)}>
+            {t.market}
+            <select
+              value={market}
+              onChange={(event) => {
+                const next = event.target.value as MarketMode
+                setMarket(next)
+                const nextInstruments = next === 'live' ? LIVE_INSTRUMENTS : OTC_INSTRUMENTS
+                setSelectedSymbol(nextInstruments[0].symbol)
+              }}
+            >
               <option value="live">Live</option>
               <option value="otc">OTC (demo)</option>
             </select>
           </label>
           <label>
-            Инструмент
+            {t.instrument}
             <select value={selectedSymbol} onChange={(event) => setSelectedSymbol(event.target.value)}>
               {instruments.map((instrument) => (
                 <option key={instrument.symbol} value={instrument.symbol}>
@@ -1285,7 +1505,7 @@ function App() {
             </select>
           </label>
           <label>
-            Экспирация
+            {t.expiry}
             <select value={expiry} onChange={(event) => setExpiry(event.target.value)}>
               {EXPIRIES.map((value) => (
                 <option key={value} value={value}>
@@ -1296,20 +1516,24 @@ function App() {
           </label>
         </div>
         <button type="button" onClick={() => void recompute()} disabled={loading}>
-          {loading ? 'Пересчитываем...' : 'Пересчитать сигнал'}
+          {loading ? t.recomputing : t.recompute}
         </button>
 
         <div className="monitorRow">
-          <label className="monitorToggle">
-            <input
-              type="checkbox"
-              checked={precisionMode}
-              onChange={(event) => setPrecisionMode(event.target.checked)}
-            />
-            Precision mode (selective entries)
+          <label>
+            Signal mode
+            <select
+              value={signalMode}
+              onChange={(event) => setSignalMode(event.target.value as SignalMode)}
+            >
+              <option value="strict">Strict (selective)</option>
+              <option value="light">Light (more forecasts)</option>
+            </select>
           </label>
           <span className="monitorMeta">
-            Precision ON: agreement ≥ {PRECISION_MIN_AGREEMENT}%, 0 fails/softs, Wavelet+Kalman+MTF lean align, vol-band/ATR-spike/chop/slope filters clear. Prefers NO TRADE. Selective filtering ≠ guaranteed winrate.
+            {signalMode === 'strict'
+              ? `Strict: agreement ≥ ${STRICT_MIN_AGREEMENT}%, 0 fails/softs, Wavelet+Kalman+MTF aligned, context filters clear. Prefers NO TRADE.`
+              : `Light: looser gates (agreement ≥ ${LIGHT_MIN_AGREEMENT}%, ≤2 fails, partial lean). More CALL/PUT, still not a guaranteed winrate.`}
           </span>
         </div>
 
@@ -1338,7 +1562,7 @@ function App() {
             Auto-monitor selected pair
           </label>
           <span className="monitorMeta">
-            Checks every {MONITOR_INTERVAL_MS / 1000}s · {precisionMode ? `precision gates: agreement ≥ ${PRECISION_MIN_AGREEMENT}%, 0 fail/soft, lean majority` : `standard gates: agreement ≥ ${STANDARD_MIN_AGREEMENT}%`} · cooldown {MONITOR_COOLDOWN_MS / 1000}s
+            Checks every {MONITOR_INTERVAL_MS / 1000}s · {signalMode === 'strict' ? `strict gates ≥ ${STRICT_MIN_AGREEMENT}%` : `light gates ≥ ${LIGHT_MIN_AGREEMENT}%`} · cooldown {MONITOR_COOLDOWN_MS / 1000}s
           </span>
           <span className="monitorMeta">{monitorStatus}</span>
           <span className="monitorMeta">Notification permission: {notificationPermission}</span>
@@ -1381,7 +1605,7 @@ function App() {
               <span>{signal.lastUpdateLabel}</span>
               <span>{signal.fetchedAtLabel}</span>
               <span>Candles used: {signal.candleCount} x 1m</span>
-              <span>{precisionMode ? 'Precision mode active: selective NO TRADE unless strong confluence' : 'Standard mode: looser entry gates'}</span>
+              <span>{signalMode === 'strict' ? 'Strict mode: selective NO TRADE unless strong confluence' : 'Light mode: more CALL/PUT, looser gates'}</span>
               <span>{signal.filterSummary}</span>
             </div>
 
@@ -1394,14 +1618,14 @@ function App() {
               </div>
               <div>
                 <p className="k">Agreement</p>
-                <p className="v">{signal.agreement}%</p>
+                <p className="v">{profile.showPercentages ? `${signal.agreement}%` : 'hidden'}</p>
               </div>
               <div>
-                <p className="k">Signal time</p>
+                <p className="k">{t.signalTime}</p>
                 <p className="v mono">{signal.signalTime}</p>
               </div>
               <div>
-                <p className="k">Entry window</p>
+                <p className="k">{t.entryWindow}</p>
                 <p className="v mono">{signal.entryWindow}</p>
               </div>
               <div>
@@ -1457,7 +1681,7 @@ function App() {
         </p>
         <p className="goldMeta">
           This is the model pass-rate on evaluated gold signals only (wins ÷ evaluated), not a guaranteed future winrate.
-          Outcomes are checked after each signal expiry against later live Yahoo GC=F candles when available.
+          GC=F scores vs Yahoo GC=F; PAXG scores vs Binance PAXGUSDT; OTC gold is excluded (demo, not live-scored).
           NO TRADE and flat/unmatched candles are excluded from the rate.
         </p>
         <p className="goldMeta">{resolverNote}</p>
@@ -1476,7 +1700,7 @@ function App() {
       </section>
 
       <section className="pipeline">
-        <h2>8-stage pipeline</h2>
+        <h2>{t.pipeline}</h2>
         <ul>
           {(signal?.stages ?? STAGE_NAMES.map((name) => ({
             name,
@@ -1507,13 +1731,69 @@ function App() {
         </ul>
       </section>
 
-      <section className="gallery">
-        <img src={signalImage} alt="Signal layout" />
-        <img src={profileImage} alt="Profile settings" />
+      <section className="panel profilePanel">
+        <h2>{t.profile}</h2>
+        <div className="row">
+          <label>
+            {t.language}
+            <select
+              value={profile.language}
+              onChange={(event) =>
+                setProfile((prev) => ({ ...prev, language: event.target.value as AppLanguage }))
+              }
+            >
+              <option value="ru">RU</option>
+              <option value="en">EN</option>
+            </select>
+          </label>
+          <label>
+            {t.timezone}
+            <select
+              value={profile.timezone}
+              onChange={(event) => setProfile((prev) => ({ ...prev, timezone: event.target.value }))}
+            >
+              {[profile.timezone, ...TIMEZONE_OPTIONS].filter((value, index, arr) => arr.indexOf(value) === index).map((tz) => (
+                <option key={tz} value={tz}>{tz}</option>
+              ))}
+            </select>
+          </label>
+          <label>
+            {t.delay}
+            <input
+              type="number"
+              min={0}
+              max={300}
+              value={profile.extraDelaySec}
+              onChange={(event) =>
+                setProfile((prev) => ({
+                  ...prev,
+                  extraDelaySec: Math.max(0, Math.min(300, Number(event.target.value) || 0)),
+                }))
+              }
+            />
+          </label>
+        </div>
+        <label className="monitorToggle">
+          <input
+            type="checkbox"
+            checked={profile.showPercentages}
+            onChange={(event) =>
+              setProfile((prev) => ({ ...prev, showPercentages: event.target.checked }))
+            }
+          />
+          {t.showPct}
+        </label>
+        <p className="monitorMeta">
+          Signal time uses timezone + extra delay. Expiry window matches gold pass-rate resolve horizon (delay + expiry minutes).
+        </p>
+        <div className="gallery">
+          <img src={signalImage} alt="Signal layout reference" />
+          <img src={profileImage} alt="Profile layout reference" />
+        </div>
       </section>
 
       <section className="history">
-        <h2>История пересчётов</h2>
+        <h2>{t.history}</h2>
         <ul>
           {history.map((item) => (
             <li key={`${item.stamp}-${item.asset}-${item.expiry}`}>
@@ -1538,7 +1818,7 @@ function App() {
         <p>
           Если live-запрос не проходит, интерфейс показывает LIVE UNAVAILABLE и не подменяет его synthetic-данными.
         </p>
-        <p>Auto-monitor сохраняет метки LIVE DATA / DEMO/SYNTHETIC и в Precision mode уведомляет только о строгих CALL/PUT.</p>
+        <p>Auto-monitor сохраняет метки LIVE DATA / DEMO/SYNTHETIC; в Strict mode уведомляет только о строгих CALL/PUT, в Light — о более частых qualifying сигналах.</p>
         <p>Live FX/Gold: Yahoo public chart 1m (EURUSD=X, GC=F, DX-Y.NYB) через Vite proxy. Crypto: Binance Vision. PAXG остаётся optional tokenized gold proxy. XAUUSD=X на Yahoo недоступен (404); GC=F — COMEX futures, не spot XAU.</p>
         <p>Сервис не запрашивает логин и пароль от брокера.</p>
       </footer>

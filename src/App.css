@@ -352,3 +352,15 @@ button:disabled {
   margin-top: 8px;
   color: #8ca3bf;
 }
+
+.profilePanel input[type='number'] {
+  background: #0b1220;
+  color: #e5edf8;
+  border: 1px solid #2d4467;
+  border-radius: 10px;
+  padding: 10px;
+}
+
+.profilePanel .gallery {
+  margin-top: 14px;
+}
