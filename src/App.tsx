@@ -11,10 +11,14 @@ type SourceKind = 'LIVE DATA' | 'DEMO/SYNTHETIC' | 'LIVE UNAVAILABLE'
 type StageStatus = 'pass' | 'soft' | 'fail'
 type ForecastOutcome = 'pending' | 'win' | 'loss' | 'skip'
 
+type FeedKind = 'binance' | 'yahoo'
+
 type Instrument = {
   label: string
   symbol: string
   sourceNote: string
+  feed: FeedKind
+  yahooSymbol?: string
 }
 
 type Candle = {
@@ -81,22 +85,23 @@ type GoldForecast = {
 }
 
 const LIVE_INSTRUMENTS: Instrument[] = [
-  { label: 'BTC/USDT', symbol: 'BTCUSDT', sourceNote: 'Binance Vision spot 1m klines' },
-  { label: 'ETH/USDT', symbol: 'ETHUSDT', sourceNote: 'Binance Vision spot 1m klines' },
-  { label: 'SOL/USDT', symbol: 'SOLUSDT', sourceNote: 'Binance Vision spot 1m klines' },
-  { label: 'XRP/USDT', symbol: 'XRPUSDT', sourceNote: 'Binance Vision spot 1m klines' },
-  { label: 'BNB/USDT', symbol: 'BNBUSDT', sourceNote: 'Binance Vision spot 1m klines' },
-  { label: 'Gold proxy (PAXG/USDT)', symbol: 'PAXGUSDT', sourceNote: 'Binance Vision tokenized gold proxy 1m klines (not spot XAUUSD)' },
-  { label: 'EUR proxy (EUR/USDT)', symbol: 'EURUSDT', sourceNote: 'Binance Vision EUR/USDT proxy 1m klines (not broker EUR/USD FX)' },
-  { label: 'USD proxy (USDC/USDT)', symbol: 'USDCUSDT', sourceNote: 'Binance Vision USDC/USDT dollar proxy 1m klines' },
+  { label: 'BTC/USDT', symbol: 'BTCUSDT', sourceNote: 'Binance Vision spot 1m klines', feed: 'binance' },
+  { label: 'ETH/USDT', symbol: 'ETHUSDT', sourceNote: 'Binance Vision spot 1m klines', feed: 'binance' },
+  { label: 'SOL/USDT', symbol: 'SOLUSDT', sourceNote: 'Binance Vision spot 1m klines', feed: 'binance' },
+  { label: 'XRP/USDT', symbol: 'XRPUSDT', sourceNote: 'Binance Vision spot 1m klines', feed: 'binance' },
+  { label: 'BNB/USDT', symbol: 'BNBUSDT', sourceNote: 'Binance Vision spot 1m klines', feed: 'binance' },
+  { label: 'EUR/USD', symbol: 'EURUSD', sourceNote: 'Yahoo Finance EURUSD=X public 1m chart candles', feed: 'yahoo', yahooSymbol: 'EURUSD=X' },
+  { label: 'Gold (GC=F)', symbol: 'GC=F', sourceNote: 'Yahoo Finance GC=F COMEX gold futures public 1m chart candles (not spot XAUUSD)', feed: 'yahoo', yahooSymbol: 'GC=F' },
+  { label: 'US Dollar Index (DXY)', symbol: 'DX-Y.NYB', sourceNote: 'Yahoo Finance DX-Y.NYB public 1m chart candles', feed: 'yahoo', yahooSymbol: 'DX-Y.NYB' },
+  { label: 'Gold token proxy (PAXG/USDT)', symbol: 'PAXGUSDT', sourceNote: 'Binance Vision tokenized gold proxy 1m klines', feed: 'binance' },
 ]
 
 const OTC_INSTRUMENTS: Instrument[] = [
-  { label: 'Gold OTC', symbol: 'XAUUSD_OTC', sourceNote: 'Synthetic OTC demo candles' },
-  { label: 'EUR/USD OTC', symbol: 'EURUSD_OTC', sourceNote: 'Synthetic OTC demo candles' },
-  { label: 'GBP/USD OTC', symbol: 'GBPUSD_OTC', sourceNote: 'Synthetic OTC demo candles' },
-  { label: 'USD/JPY OTC', symbol: 'USDJPY_OTC', sourceNote: 'Synthetic OTC demo candles' },
-  { label: 'AUD/CAD OTC', symbol: 'AUDCAD_OTC', sourceNote: 'Synthetic OTC demo candles' },
+  { label: 'Gold OTC', symbol: 'XAUUSD_OTC', sourceNote: 'Synthetic OTC demo candles', feed: 'binance' },
+  { label: 'EUR/USD OTC', symbol: 'EURUSD_OTC', sourceNote: 'Synthetic OTC demo candles', feed: 'binance' },
+  { label: 'GBP/USD OTC', symbol: 'GBPUSD_OTC', sourceNote: 'Synthetic OTC demo candles', feed: 'binance' },
+  { label: 'USD/JPY OTC', symbol: 'USDJPY_OTC', sourceNote: 'Synthetic OTC demo candles', feed: 'binance' },
+  { label: 'AUD/CAD OTC', symbol: 'AUDCAD_OTC', sourceNote: 'Synthetic OTC demo candles', feed: 'binance' },
 ]
 
 const EXPIRIES = ['1m', '2m', '3m', '5m', '15m']
@@ -108,8 +113,8 @@ const MONITOR_COOLDOWN_MS = 120_000
 const STANDARD_MIN_AGREEMENT = 70
 const PRECISION_MIN_AGREEMENT = 80
 const GOLD_TRACK_KEY = 'cryptoanalys.goldForecasts.v1'
-const GOLD_EVAL_SYMBOL = 'PAXGUSDT'
-const GOLD_SYMBOLS = new Set(['PAXGUSDT', 'XAUUSD_OTC'])
+const GOLD_EVAL_SYMBOL = 'GC=F'
+const GOLD_SYMBOLS = new Set(['GC=F', 'PAXGUSDT', 'XAUUSD_OTC'])
 
 const mean = (values: number[]) =>
   values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : 0
@@ -385,6 +390,86 @@ const parseCandles = (raw: unknown[]): Candle[] =>
     }
   })
 
+
+const parseYahooCandles = (payload: any): Candle[] => {
+  const result = payload?.chart?.result?.[0]
+  if (!result) {
+    throw new Error('Yahoo chart result empty')
+  }
+
+  const timestamps: number[] = result.timestamp ?? []
+  const quote = result.indicators?.quote?.[0]
+  if (!quote) {
+    throw new Error('Yahoo quote series empty')
+  }
+
+  const opens: Array<number | null> = quote.open ?? []
+  const highs: Array<number | null> = quote.high ?? []
+  const lows: Array<number | null> = quote.low ?? []
+  const closes: Array<number | null> = quote.close ?? []
+  const volumes: Array<number | null> = quote.volume ?? []
+  const candles: Candle[] = []
+
+  for (let index = 0; index < timestamps.length; index += 1) {
+    const close = closes[index]
+    const open = opens[index]
+    const high = highs[index]
+    const low = lows[index]
+    if (close == null || open == null || high == null || low == null) {
+      continue
+    }
+
+    const openTime = timestamps[index] * 1000
+    candles.push({
+      openTime,
+      closeTime: openTime + 60_000 - 1,
+      open,
+      high,
+      low,
+      close,
+      volume: volumes[index] ?? 0,
+    })
+  }
+
+  if (!candles.length) {
+    throw new Error('Yahoo returned no valid 1m candles')
+  }
+
+  return candles
+}
+
+const fetchYahooCandles = async (yahooSymbol: string, target = LIVE_CANDLE_TARGET) => {
+  const encoded = encodeURIComponent(yahooSymbol)
+  const path = `/v8/finance/chart/${encoded}?interval=1m&range=5d`
+  const attempts = [
+    `/api/yahoo${path}`,
+    `https://query1.finance.yahoo.com${path}`,
+  ]
+
+  let lastError = 'unknown Yahoo fetch failure'
+
+  for (const url of attempts) {
+    try {
+      const response = await fetch(url, {
+        headers: {
+          Accept: 'application/json',
+        },
+      })
+      if (!response.ok) {
+        lastError = `HTTP ${response.status}`
+        continue
+      }
+      const payload = await response.json()
+      const candles = parseYahooCandles(payload)
+      return candles.slice(-target)
+    } catch (error) {
+      lastError = error instanceof Error ? error.message : 'network error'
+    }
+  }
+
+  throw new Error(lastError)
+}
+
 const fetchLiveCandlePage = async (symbol: string, limit: number, endTime?: number) => {
   const endParam = endTime == null ? '' : `&endTime=${endTime}`
   const attempts = [
@@ -440,6 +525,14 @@ const fetchLiveCandles = async (symbol: string, target = LIVE_CANDLE_TARGET) => 
   }
 
   return deduped.slice(-target)
+}
+
+
+const fetchLiveCandlesForInstrument = async (instrument: Instrument, target = LIVE_CANDLE_TARGET) => {
+  if (instrument.feed === 'yahoo') {
+    return fetchYahooCandles(instrument.yahooSymbol ?? instrument.symbol, target)
+  }
+  return fetchLiveCandles(instrument.symbol, target)
 }
 
 const loadGoldForecasts = (): GoldForecast[] => {
@@ -514,8 +607,8 @@ const scoreForecast = (
     exitPrice,
     evaluatedAt: Date.now(),
     note: forecast.symbol === 'XAUUSD_OTC'
-      ? 'OTC gold signal scored against live PAXG/USDT gold proxy after expiry.'
-      : 'Live gold signal scored against later PAXG/USDT candle after expiry.',
+      ? 'OTC gold signal scored against live Yahoo GC=F after expiry.'
+      : 'Live gold signal scored against later Yahoo GC=F candle after expiry.',
   }
 }
 
@@ -741,8 +834,8 @@ function App() {
       entrySource: nextSignal.source,
       outcome: 'pending',
       note: instrument.symbol === 'XAUUSD_OTC'
-        ? 'Pending: OTC gold will be scored against live PAXG/USDT after expiry when candles are available.'
-        : 'Pending: live gold will be scored against later PAXG/USDT candles after expiry.',
+        ? 'Pending: OTC gold will be scored against live Yahoo GC=F after expiry when candles are available.'
+        : 'Pending: live gold will be scored against later Yahoo GC=F candles after expiry.',
     }
 
     setGoldForecasts((previous) => {
@@ -833,7 +926,7 @@ function App() {
 
       if (market === 'live') {
         try {
-          candles = await fetchLiveCandles(selectedInstrument.symbol)
+          candles = await fetchLiveCandlesForInstrument(selectedInstrument)
           source = 'LIVE DATA'
           sourceDetail = `Fetched from ${selectedInstrument.sourceNote} and recomputed from the newest closed candles.`
         } catch (liveError) {
@@ -921,7 +1014,7 @@ function App() {
       }
 
       try {
-        const candles = await fetchLiveCandles(GOLD_EVAL_SYMBOL, LIVE_CANDLE_PAGE)
+        const candles = await fetchYahooCandles(GOLD_EVAL_SYMBOL, LIVE_CANDLE_PAGE)
         setGoldForecasts((previous) =>
           previous.map((item) => {
             if (item.outcome !== 'pending' || Date.now() < item.resolveAt) {
@@ -931,7 +1024,7 @@ function App() {
             return { ...item, ...scored }
           }),
         )
-        setResolverNote(`Resolved ${pending.length} gold forecast(s) against live ${GOLD_EVAL_SYMBOL} candles.`)
+        setResolverNote(`Resolved ${pending.length} gold forecast(s) against live Yahoo ${GOLD_EVAL_SYMBOL} candles.`)
       } catch (resolveError) {
         setResolverNote(
           `Could not resolve gold forecasts yet (${resolveError instanceof Error ? resolveError.message : 'unknown error'}).`,
@@ -1218,13 +1311,13 @@ function App() {
           Agreement показывает согласованность текущих фильтров, а не вероятность выигрыша.
         </p>
         <p>
-          Live mode использует до 1500 последних 1m-свечей Binance Vision (две страницы по 1000). OTC mode всегда synthetic demo с тем же окном.
+          Live mode: crypto через Binance Vision; EUR/USD, Gold GC=F и DXY через Yahoo Finance public 1m chart (до ~1500 свечей). OTC mode всегда synthetic demo.
         </p>
         <p>
           Если live-запрос не проходит, интерфейс показывает LIVE UNAVAILABLE и не подменяет его synthetic-данными.
         </p>
         <p>Auto-monitor сохраняет метки LIVE DATA / DEMO/SYNTHETIC и в Precision mode уведомляет только о строгих CALL/PUT.</p>
-        <p>Gold/EUR/USD live сейчас — Binance proxy (PAXG/EURUSDT/USDC). Бесплатные FX endpoints дают mainly daily/latest rates, не 1m-свечи. True EUR/USD и XAUUSD 1m обычно требуют API key (Twelve Data / Polygon / similar).</p>
+        <p>Live FX/Gold: Yahoo public chart 1m (EURUSD=X, GC=F, DX-Y.NYB) через Vite proxy. Crypto: Binance Vision. PAXG остаётся optional tokenized gold proxy. XAUUSD=X на Yahoo недоступен (404); GC=F — COMEX futures, не spot XAU.</p>
         <p>Сервис не запрашивает логин и пароль от брокера.</p>
       </footer>
     </main>
