@@ -47,6 +47,7 @@ type SignalResult = {
   marketLabel: string
   latestPrice: string
   changeLabel: string
+  candleCount: number
   stages: StageResult[]
   createdAt: number
   expiryMinutes: number
@@ -100,6 +101,8 @@ const OTC_INSTRUMENTS: Instrument[] = [
 
 const EXPIRIES = ['1m', '2m', '3m', '5m', '15m']
 const STAGE_NAMES = ['Wavelet', 'MAD', 'Kalman', 'PACF', 'EWMA', 'GARCH(1,1)', 'CUSUM', 'MTF']
+const LIVE_CANDLE_TARGET = 1500
+const LIVE_CANDLE_PAGE = 1000
 const GOLD_TRACK_KEY = 'cryptoanalys.goldForecasts.v1'
 const GOLD_EVAL_SYMBOL = 'PAXGUSDT'
 const GOLD_SYMBOLS = new Set(['PAXGUSDT', 'XAUUSD_OTC'])
@@ -378,10 +381,11 @@ const parseCandles = (raw: unknown[]): Candle[] =>
     }
   })
 
-const fetchLiveCandles = async (symbol: string, limit = 180) => {
+const fetchLiveCandlePage = async (symbol: string, limit: number, endTime?: number) => {
+  const endParam = endTime == null ? '' : `&endTime=${endTime}`
   const attempts = [
-    `/api/binance/api/v3/klines?symbol=${symbol}&interval=1m&limit=${limit}`,
-    `https://data-api.binance.vision/api/v3/klines?symbol=${symbol}&interval=1m&limit=${limit}`,
+    `/api/binance/api/v3/klines?symbol=${symbol}&interval=1m&limit=${limit}${endParam}`,
+    `https://data-api.binance.vision/api/v3/klines?symbol=${symbol}&interval=1m&limit=${limit}${endParam}`,
   ]
 
   let lastError = 'unknown live fetch failure'
@@ -402,6 +406,36 @@ const fetchLiveCandles = async (symbol: string, limit = 180) => {
   }
 
   throw new Error(lastError)
+}
+
+const fetchLiveCandles = async (symbol: string, target = LIVE_CANDLE_TARGET) => {
+  const newest = await fetchLiveCandlePage(symbol, Math.min(LIVE_CANDLE_PAGE, target))
+  if (!newest.length) {
+    throw new Error('empty live candle response')
+  }
+
+  if (newest.length >= target) {
+    return newest.slice(-target)
+  }
+
+  const older = await fetchLiveCandlePage(
+    symbol,
+    Math.min(LIVE_CANDLE_PAGE, target - newest.length),
+    newest[0].openTime - 1,
+  )
+
+  const merged = [...older, ...newest]
+  const deduped: Candle[] = []
+  const seen = new Set<number>()
+  for (const candle of merged) {
+    if (seen.has(candle.openTime)) {
+      continue
+    }
+    seen.add(candle.openTime)
+    deduped.push(candle)
+  }
+
+  return deduped.slice(-target)
 }
 
 const loadGoldForecasts = (): GoldForecast[] => {
@@ -522,6 +556,7 @@ const buildSignal = (
     sourceDetail,
     lastUpdateLabel: `${formatClock(lastUpdate)} last closed candle`,
     fetchedAtLabel: `${formatClock(now)} recomputed from latest candles`,
+    candleCount: candles.length,
     marketLabel: instrumentLabel,
     latestPrice: formatPrice(price),
     changeLabel: `${change >= 0 ? '+' : ''}${change.toFixed(2)}% vs previous candle`,
@@ -651,6 +686,7 @@ function App() {
             marketLabel: selectedInstrument.label,
             latestPrice: 'n/a',
             changeLabel: 'n/a',
+            candleCount: 0,
             stages: STAGE_NAMES.map((name) => ({
               name,
               status: 'fail',
@@ -668,7 +704,7 @@ function App() {
       } else {
         source = 'DEMO/SYNTHETIC'
         sourceDetail = `${selectedInstrument.sourceNote}. This mode is for demo only and is not a live forecast.`
-        candles = makeSyntheticCandles(selectedInstrument.symbol, 180)
+        candles = makeSyntheticCandles(selectedInstrument.symbol, LIVE_CANDLE_TARGET)
       }
 
       if (requestId !== requestIdRef.current) {
@@ -715,7 +751,7 @@ function App() {
       }
 
       try {
-        const candles = await fetchLiveCandles(GOLD_EVAL_SYMBOL, 240)
+        const candles = await fetchLiveCandles(GOLD_EVAL_SYMBOL, LIVE_CANDLE_PAGE)
         setGoldForecasts((previous) =>
           previous.map((item) => {
             if (item.outcome !== 'pending' || Date.now() < item.resolveAt) {
@@ -798,6 +834,7 @@ function App() {
               <span>{signal.sourceDetail}</span>
               <span>{signal.lastUpdateLabel}</span>
               <span>{signal.fetchedAtLabel}</span>
+              <span>Candles used: {signal.candleCount} x 1m</span>
             </div>
 
             <article className="signal">
@@ -834,6 +871,10 @@ function App() {
               <div>
                 <p className="k">Mode</p>
                 <p className="v mono">{signal.source}</p>
+              </div>
+              <div>
+                <p className="k">Candle window</p>
+                <p className="v mono">{signal.candleCount} x 1m</p>
               </div>
             </article>
           </>
@@ -944,7 +985,7 @@ function App() {
           Agreement показывает согласованность текущих фильтров, а не вероятность выигрыша.
         </p>
         <p>
-          Live mode использует последние 1m-свечи Binance Vision. OTC mode всегда synthetic demo.
+          Live mode использует до 1500 последних 1m-свечей Binance Vision (две страницы по 1000). OTC mode всегда synthetic demo с тем же окном.
         </p>
         <p>
           Если live-запрос не проходит, интерфейс показывает LIVE UNAVAILABLE и не подменяет его synthetic-данными.
