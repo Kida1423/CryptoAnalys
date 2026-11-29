@@ -86,9 +86,9 @@ const LIVE_INSTRUMENTS: Instrument[] = [
   { label: 'SOL/USDT', symbol: 'SOLUSDT', sourceNote: 'Binance Vision spot 1m klines' },
   { label: 'XRP/USDT', symbol: 'XRPUSDT', sourceNote: 'Binance Vision spot 1m klines' },
   { label: 'BNB/USDT', symbol: 'BNBUSDT', sourceNote: 'Binance Vision spot 1m klines' },
-  { label: 'Gold (PAXG/USDT)', symbol: 'PAXGUSDT', sourceNote: 'Binance Vision tokenized gold proxy 1m klines' },
-  { label: 'Euro (EUR/USDT)', symbol: 'EURUSDT', sourceNote: 'Binance Vision euro proxy 1m klines' },
-  { label: 'US Dollar Proxy (USDC/USDT)', symbol: 'USDCUSDT', sourceNote: 'Binance Vision dollar proxy 1m klines' },
+  { label: 'Gold proxy (PAXG/USDT)', symbol: 'PAXGUSDT', sourceNote: 'Binance Vision tokenized gold proxy 1m klines (not spot XAUUSD)' },
+  { label: 'EUR proxy (EUR/USDT)', symbol: 'EURUSDT', sourceNote: 'Binance Vision EUR/USDT proxy 1m klines (not broker EUR/USD FX)' },
+  { label: 'USD proxy (USDC/USDT)', symbol: 'USDCUSDT', sourceNote: 'Binance Vision USDC/USDT dollar proxy 1m klines' },
 ]
 
 const OTC_INSTRUMENTS: Instrument[] = [
@@ -105,7 +105,8 @@ const LIVE_CANDLE_TARGET = 1500
 const LIVE_CANDLE_PAGE = 1000
 const MONITOR_INTERVAL_MS = 45_000
 const MONITOR_COOLDOWN_MS = 120_000
-const MONITOR_MIN_AGREEMENT = 70
+const STANDARD_MIN_AGREEMENT = 70
+const PRECISION_MIN_AGREEMENT = 80
 const GOLD_TRACK_KEY = 'cryptoanalys.goldForecasts.v1'
 const GOLD_EVAL_SYMBOL = 'PAXGUSDT'
 const GOLD_SYMBOLS = new Set(['PAXGUSDT', 'XAUUSD_OTC'])
@@ -524,22 +525,61 @@ const buildSignal = (
   sourceDetail: string,
   instrumentLabel: string,
   expiry: string,
+  precisionMode: boolean,
 ): SignalResult => {
   const stages = computeAnalysis(candles, expiry)
   const bullish = stages.filter((stage) => stage.bias > 0.08).length
   const bearish = stages.filter((stage) => stage.bias < -0.08).length
+  const leanCall = stages.filter((stage) => stage.lean === 'CALL').length
+  const leanPut = stages.filter((stage) => stage.lean === 'PUT').length
   const blockers = stages.filter((stage) => stage.status === 'fail').length
   const softs = stages.filter((stage) => stage.status === 'soft').length
+  const criticalFail = stages.some(
+    (stage) => stage.status === 'fail' && (stage.name === 'CUSUM' || stage.name === 'GARCH(1,1)' || stage.name === 'EWMA'),
+  )
+  const mtf = stages.find((stage) => stage.name === 'MTF')
   let direction: Direction = 'NO TRADE'
 
-  if (blockers <= 1 && bullish >= 5 && bullish - bearish >= 2) {
+  if (precisionMode) {
+    const strongCall =
+      !criticalFail &&
+      blockers === 0 &&
+      softs === 0 &&
+      bullish >= 6 &&
+      bullish - bearish >= 3 &&
+      leanCall >= 5 &&
+      leanCall - leanPut >= 3 &&
+      mtf?.lean === 'CALL'
+    const strongPut =
+      !criticalFail &&
+      blockers === 0 &&
+      softs === 0 &&
+      bearish >= 6 &&
+      bearish - bullish >= 3 &&
+      leanPut >= 5 &&
+      leanPut - leanCall >= 3 &&
+      mtf?.lean === 'PUT'
+
+    if (strongCall) {
+      direction = 'CALL'
+    } else if (strongPut) {
+      direction = 'PUT'
+    }
+  } else if (blockers <= 1 && !criticalFail && bullish >= 5 && bullish - bearish >= 2) {
     direction = 'CALL'
-  } else if (blockers <= 1 && bearish >= 5 && bearish - bullish >= 2) {
+  } else if (blockers <= 1 && !criticalFail && bearish >= 5 && bearish - bullish >= 2) {
     direction = 'PUT'
   }
 
   const directionalCount = direction === 'CALL' ? bullish : direction === 'PUT' ? bearish : Math.max(bullish, bearish)
-  const agreement = clamp(Math.round(((directionalCount + (8 - blockers) * 0.35 - softs * 0.15) / 8) * 100), 38, 92)
+  const leanCount = direction === 'CALL' ? leanCall : direction === 'PUT' ? leanPut : Math.max(leanCall, leanPut)
+  const rawAgreement = ((directionalCount * 0.55 + leanCount * 0.45 + (8 - blockers) * 0.25 - softs * 0.2) / 8) * 100
+  const agreement = clamp(Math.round(rawAgreement), 38, 96)
+
+  // Precision mode suppresses weak CALL/PUT by forcing NO TRADE below the selective threshold.
+  if (precisionMode && direction !== 'NO TRADE' && (agreement < PRECISION_MIN_AGREEMENT || criticalFail || blockers > 0 || softs > 0)) {
+    direction = 'NO TRADE'
+  }
   const now = Date.now()
   const expiryMinutes = Number.parseInt(expiry, 10)
   const signalTime = now
@@ -574,18 +614,38 @@ const buildSignal = (
 const signalFingerprint = (signal: SignalResult, symbol: string, expiryValue: string) =>
   `${symbol}|${expiryValue}|${signal.direction}|${signal.source}|${signal.agreement}`
 
-const isHighQualitySignal = (signal: SignalResult) => {
+const isHighQualitySignal = (signal: SignalResult, precisionMode: boolean) => {
   if (signal.direction !== 'CALL' && signal.direction !== 'PUT') {
     return false
   }
   if (signal.source === 'LIVE UNAVAILABLE') {
     return false
   }
-  if (signal.agreement < MONITOR_MIN_AGREEMENT) {
+
+  const minAgreement = precisionMode ? PRECISION_MIN_AGREEMENT : STANDARD_MIN_AGREEMENT
+  if (signal.agreement < minAgreement) {
     return false
   }
+
   const fails = signal.stages.filter((stage) => stage.status === 'fail')
-  const criticalFail = fails.some((stage) => stage.name === 'CUSUM' || stage.name === 'GARCH(1,1)')
+  const softs = signal.stages.filter((stage) => stage.status === 'soft')
+  const criticalFail = fails.some(
+    (stage) => stage.name === 'CUSUM' || stage.name === 'GARCH(1,1)' || stage.name === 'EWMA',
+  )
+  const leanCall = signal.stages.filter((stage) => stage.lean === 'CALL').length
+  const leanPut = signal.stages.filter((stage) => stage.lean === 'PUT').length
+  const leanMajority =
+    (signal.direction === 'CALL' && leanCall >= 5 && leanCall - leanPut >= 3) ||
+    (signal.direction === 'PUT' && leanPut >= 5 && leanPut - leanCall >= 3)
+  const mtf = signal.stages.find((stage) => stage.name === 'MTF')
+  const mtfAligned =
+    (signal.direction === 'CALL' && mtf?.lean === 'CALL') ||
+    (signal.direction === 'PUT' && mtf?.lean === 'PUT')
+
+  if (precisionMode) {
+    return !criticalFail && fails.length === 0 && softs.length === 0 && leanMajority && mtfAligned
+  }
+
   return fails.length <= 1 && !criticalFail
 }
 
@@ -600,6 +660,7 @@ function App() {
   const [error, setError] = useState<string | null>(null)
   const [goldForecasts, setGoldForecasts] = useState<GoldForecast[]>(() => loadGoldForecasts())
   const [resolverNote, setResolverNote] = useState('Waiting for gold signals to expire.')
+  const [precisionMode, setPrecisionMode] = useState(true)
   const [autoMonitor, setAutoMonitor] = useState(false)
   const [monitorStatus, setMonitorStatus] = useState('Auto-monitor off')
   const [toast, setToast] = useState<string | null>(null)
@@ -610,6 +671,7 @@ function App() {
   const lastNotifyKeyRef = useRef('')
   const lastNotifyAtRef = useRef(0)
   const autoMonitorRef = useRef(false)
+  const precisionModeRef = useRef(true)
   const selectedSymbolRef = useRef(selectedSymbol)
   const expiryRef = useRef(expiry)
   const marketRef = useRef(market)
@@ -625,6 +687,7 @@ function App() {
   const selectedInstrument = instruments.find((instrument) => instrument.symbol === selectedSymbol) ?? instruments[0]
 
   autoMonitorRef.current = autoMonitor
+  precisionModeRef.current = precisionMode
   selectedSymbolRef.current = selectedSymbol
   expiryRef.current = expiry
   marketRef.current = market
@@ -721,8 +784,8 @@ function App() {
     if (!autoMonitorRef.current) {
       return
     }
-    if (!isHighQualitySignal(nextSignal)) {
-      setMonitorStatus(`Monitoring ${instrument.label}: no high-quality CALL/PUT yet (${nextSignal.direction}, ${nextSignal.agreement}%).`)
+    if (!isHighQualitySignal(nextSignal, precisionModeRef.current)) {
+      setMonitorStatus(`Monitoring ${instrument.label}: no precision-quality CALL/PUT yet (${nextSignal.direction}, ${nextSignal.agreement}%).`)
       return
     }
 
@@ -817,7 +880,7 @@ function App() {
         return
       }
 
-      const nextSignal = buildSignal(candles, source, sourceDetail, selectedInstrument.label, expiry)
+      const nextSignal = buildSignal(candles, source, sourceDetail, selectedInstrument.label, expiry, precisionMode)
       setSignal(nextSignal)
       trackGoldSignal(nextSignal, selectedInstrument, expiry)
       maybeNotifyHighQuality(nextSignal, selectedInstrument, expiry)
@@ -897,7 +960,7 @@ function App() {
     tick()
     const timer = window.setInterval(tick, MONITOR_INTERVAL_MS)
     return () => window.clearInterval(timer)
-  }, [autoMonitor, selectedSymbol, expiry, market])
+  }, [autoMonitor, selectedSymbol, expiry, market, precisionMode])
 
   return (
     <main className="app">
@@ -951,6 +1014,20 @@ function App() {
           <label className="monitorToggle">
             <input
               type="checkbox"
+              checked={precisionMode}
+              onChange={(event) => setPrecisionMode(event.target.checked)}
+            />
+            Precision mode (selective entries)
+          </label>
+          <span className="monitorMeta">
+            Precision ON targets strict confluence: agreement ≥ {PRECISION_MIN_AGREEMENT}%, 0 fails, 0 softs, lean majority, MTF aligned. Default prefers NO TRADE. This aims for selective ~3:1-style filtering, not a guaranteed winrate.
+          </span>
+        </div>
+
+        <div className="monitorRow">
+          <label className="monitorToggle">
+            <input
+              type="checkbox"
               checked={autoMonitor}
               onChange={(event) => {
                 const enabled = event.target.checked
@@ -972,7 +1049,7 @@ function App() {
             Auto-monitor selected pair
           </label>
           <span className="monitorMeta">
-            Checks every {MONITOR_INTERVAL_MS / 1000}s · notify if CALL/PUT, agreement ≥ {MONITOR_MIN_AGREEMENT}%, no critical fail · cooldown {MONITOR_COOLDOWN_MS / 1000}s
+            Checks every {MONITOR_INTERVAL_MS / 1000}s · {precisionMode ? `precision gates: agreement ≥ ${PRECISION_MIN_AGREEMENT}%, 0 fail/soft, lean majority` : `standard gates: agreement ≥ ${STANDARD_MIN_AGREEMENT}%`} · cooldown {MONITOR_COOLDOWN_MS / 1000}s
           </span>
           <span className="monitorMeta">{monitorStatus}</span>
           <span className="monitorMeta">Notification permission: {notificationPermission}</span>
@@ -990,6 +1067,7 @@ function App() {
               <span>{signal.lastUpdateLabel}</span>
               <span>{signal.fetchedAtLabel}</span>
               <span>Candles used: {signal.candleCount} x 1m</span>
+              <span>{precisionMode ? 'Precision mode active: selective NO TRADE unless strong confluence' : 'Standard mode: looser entry gates'}</span>
             </div>
 
             <article className="signal">
@@ -1145,7 +1223,8 @@ function App() {
         <p>
           Если live-запрос не проходит, интерфейс показывает LIVE UNAVAILABLE и не подменяет его synthetic-данными.
         </p>
-        <p>Auto-monitor сохраняет метки LIVE DATA / DEMO/SYNTHETIC и уведомляет только о CALL/PUT выше порога качества.</p>
+        <p>Auto-monitor сохраняет метки LIVE DATA / DEMO/SYNTHETIC и в Precision mode уведомляет только о строгих CALL/PUT.</p>
+        <p>Gold/EUR/USD live сейчас — Binance proxy (PAXG/EURUSDT/USDC). Бесплатные FX endpoints дают mainly daily/latest rates, не 1m-свечи. True EUR/USD и XAUUSD 1m обычно требуют API key (Twelve Data / Polygon / similar).</p>
         <p>Сервис не запрашивает логин и пароль от брокера.</p>
       </footer>
     </main>
