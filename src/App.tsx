@@ -103,6 +103,9 @@ const EXPIRIES = ['1m', '2m', '3m', '5m', '15m']
 const STAGE_NAMES = ['Wavelet', 'MAD', 'Kalman', 'PACF', 'EWMA', 'GARCH(1,1)', 'CUSUM', 'MTF']
 const LIVE_CANDLE_TARGET = 1500
 const LIVE_CANDLE_PAGE = 1000
+const MONITOR_INTERVAL_MS = 45_000
+const MONITOR_COOLDOWN_MS = 120_000
+const MONITOR_MIN_AGREEMENT = 70
 const GOLD_TRACK_KEY = 'cryptoanalys.goldForecasts.v1'
 const GOLD_EVAL_SYMBOL = 'PAXGUSDT'
 const GOLD_SYMBOLS = new Set(['PAXGUSDT', 'XAUUSD_OTC'])
@@ -567,6 +570,25 @@ const buildSignal = (
   }
 }
 
+
+const signalFingerprint = (signal: SignalResult, symbol: string, expiryValue: string) =>
+  `${symbol}|${expiryValue}|${signal.direction}|${signal.source}|${signal.agreement}`
+
+const isHighQualitySignal = (signal: SignalResult) => {
+  if (signal.direction !== 'CALL' && signal.direction !== 'PUT') {
+    return false
+  }
+  if (signal.source === 'LIVE UNAVAILABLE') {
+    return false
+  }
+  if (signal.agreement < MONITOR_MIN_AGREEMENT) {
+    return false
+  }
+  const fails = signal.stages.filter((stage) => stage.status === 'fail')
+  const criticalFail = fails.some((stage) => stage.name === 'CUSUM' || stage.name === 'GARCH(1,1)')
+  return fails.length <= 1 && !criticalFail
+}
+
 function App() {
   const [market, setMarket] = useState<MarketMode>('live')
   const instruments = useMemo(() => (market === 'live' ? LIVE_INSTRUMENTS : OTC_INSTRUMENTS), [market])
@@ -578,7 +600,19 @@ function App() {
   const [error, setError] = useState<string | null>(null)
   const [goldForecasts, setGoldForecasts] = useState<GoldForecast[]>(() => loadGoldForecasts())
   const [resolverNote, setResolverNote] = useState('Waiting for gold signals to expire.')
+  const [autoMonitor, setAutoMonitor] = useState(false)
+  const [monitorStatus, setMonitorStatus] = useState('Auto-monitor off')
+  const [toast, setToast] = useState<string | null>(null)
+  const [notificationPermission, setNotificationPermission] = useState<NotificationPermission>(
+    typeof Notification === 'undefined' ? 'denied' : Notification.permission,
+  )
   const requestIdRef = useRef(0)
+  const lastNotifyKeyRef = useRef('')
+  const lastNotifyAtRef = useRef(0)
+  const autoMonitorRef = useRef(false)
+  const selectedSymbolRef = useRef(selectedSymbol)
+  const expiryRef = useRef(expiry)
+  const marketRef = useRef(market)
 
   useEffect(() => {
     setSelectedSymbol(instruments[0].symbol)
@@ -589,6 +623,11 @@ function App() {
   }, [goldForecasts])
 
   const selectedInstrument = instruments.find((instrument) => instrument.symbol === selectedSymbol) ?? instruments[0]
+
+  autoMonitorRef.current = autoMonitor
+  selectedSymbolRef.current = selectedSymbol
+  expiryRef.current = expiry
+  marketRef.current = market
 
   const goldStats = useMemo(() => {
     const evaluated = goldForecasts.filter((item) => item.outcome === 'win' || item.outcome === 'loss')
@@ -649,6 +688,73 @@ function App() {
       }
       return [forecast, ...previous].slice(0, 120)
     })
+  }
+
+
+  const showToast = (message: string) => {
+    setToast(message)
+    window.setTimeout(() => {
+      setToast((current) => (current === message ? null : current))
+    }, 8000)
+  }
+
+  const requestNotificationPermission = async () => {
+    if (typeof Notification === 'undefined') {
+      setNotificationPermission('denied')
+      setMonitorStatus('Browser notifications are not supported here.')
+      return false
+    }
+    if (Notification.permission === 'granted') {
+      setNotificationPermission('granted')
+      return true
+    }
+    if (Notification.permission === 'denied') {
+      setNotificationPermission('denied')
+      return false
+    }
+    const result = await Notification.requestPermission()
+    setNotificationPermission(result)
+    return result === 'granted'
+  }
+
+  const maybeNotifyHighQuality = (nextSignal: SignalResult, instrument: Instrument, expiryValue: string) => {
+    if (!autoMonitorRef.current) {
+      return
+    }
+    if (!isHighQualitySignal(nextSignal)) {
+      setMonitorStatus(`Monitoring ${instrument.label}: no high-quality CALL/PUT yet (${nextSignal.direction}, ${nextSignal.agreement}%).`)
+      return
+    }
+
+    const key = signalFingerprint(nextSignal, instrument.symbol, expiryValue)
+    const now = Date.now()
+    if (key === lastNotifyKeyRef.current) {
+      setMonitorStatus(`Monitoring ${instrument.label}: latest high-quality signal already notified.`)
+      return
+    }
+    if (now - lastNotifyAtRef.current < MONITOR_COOLDOWN_MS) {
+      setMonitorStatus(`Monitoring ${instrument.label}: cooldown active to avoid spam.`)
+      return
+    }
+
+    lastNotifyKeyRef.current = key
+    lastNotifyAtRef.current = now
+
+    const title = `${nextSignal.direction} · ${instrument.label}`
+    const body = `${nextSignal.source} · agreement ${nextSignal.agreement}% · expiry ${expiryValue} · candles ${nextSignal.candleCount}`
+    showToast(`${title} — ${body}`)
+    setMonitorStatus(`Notified: ${title} (${nextSignal.source}).`)
+
+    if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      try {
+        new Notification(title, {
+          body,
+          tag: `cryptoanalys-${instrument.symbol}`,
+        })
+      } catch {
+        // Ignore environments that block Notification construction.
+      }
+    }
   }
 
   const recompute = async () => {
@@ -714,6 +820,7 @@ function App() {
       const nextSignal = buildSignal(candles, source, sourceDetail, selectedInstrument.label, expiry)
       setSignal(nextSignal)
       trackGoldSignal(nextSignal, selectedInstrument, expiry)
+      maybeNotifyHighQuality(nextSignal, selectedInstrument, expiry)
       setHistory((previous) => [
         {
           stamp: formatClock(Date.now()),
@@ -776,8 +883,25 @@ function App() {
     return () => window.clearInterval(timer)
   }, [])
 
+
+  useEffect(() => {
+    if (!autoMonitor) {
+      return
+    }
+
+    const tick = () => {
+      void recompute()
+    }
+
+    // Immediate refresh when monitor is enabled, then periodic background recompute.
+    tick()
+    const timer = window.setInterval(tick, MONITOR_INTERVAL_MS)
+    return () => window.clearInterval(timer)
+  }, [autoMonitor, selectedSymbol, expiry, market])
+
   return (
     <main className="app">
+      {toast ? <div className="toastBanner" role="status">{toast}</div> : null}
       <header className="hero">
         <p className="label">CryptoAnalys signal desk</p>
         <h1>Прозрачный сигнал по последним свечам</h1>
@@ -822,6 +946,37 @@ function App() {
         <button type="button" onClick={() => void recompute()} disabled={loading}>
           {loading ? 'Пересчитываем...' : 'Пересчитать сигнал'}
         </button>
+
+        <div className="monitorRow">
+          <label className="monitorToggle">
+            <input
+              type="checkbox"
+              checked={autoMonitor}
+              onChange={(event) => {
+                const enabled = event.target.checked
+                setAutoMonitor(enabled)
+                if (!enabled) {
+                  setMonitorStatus('Auto-monitor off')
+                  return
+                }
+                void (async () => {
+                  const granted = await requestNotificationPermission()
+                  setMonitorStatus(
+                    granted
+                      ? `Auto-monitor on for ${selectedInstrument.label}. Browser notifications enabled.`
+                      : `Auto-monitor on for ${selectedInstrument.label}. In-app alerts only (notification permission not granted).`,
+                  )
+                })()
+              }}
+            />
+            Auto-monitor selected pair
+          </label>
+          <span className="monitorMeta">
+            Checks every {MONITOR_INTERVAL_MS / 1000}s · notify if CALL/PUT, agreement ≥ {MONITOR_MIN_AGREEMENT}%, no critical fail · cooldown {MONITOR_COOLDOWN_MS / 1000}s
+          </span>
+          <span className="monitorMeta">{monitorStatus}</span>
+          <span className="monitorMeta">Notification permission: {notificationPermission}</span>
+        </div>
 
         {signal ? (
           <>
@@ -990,6 +1145,7 @@ function App() {
         <p>
           Если live-запрос не проходит, интерфейс показывает LIVE UNAVAILABLE и не подменяет его synthetic-данными.
         </p>
+        <p>Auto-monitor сохраняет метки LIVE DATA / DEMO/SYNTHETIC и уведомляет только о CALL/PUT выше порога качества.</p>
         <p>Сервис не запрашивает логин и пароль от брокера.</p>
       </footer>
     </main>
