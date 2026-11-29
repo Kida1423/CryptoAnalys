@@ -9,6 +9,7 @@ type Direction = 'CALL' | 'PUT' | 'NO TRADE'
 type StageLean = 'CALL' | 'PUT' | 'NEUTRAL'
 type SourceKind = 'LIVE DATA' | 'DEMO/SYNTHETIC' | 'LIVE UNAVAILABLE'
 type StageStatus = 'pass' | 'soft' | 'fail'
+type ForecastOutcome = 'pending' | 'win' | 'loss' | 'skip'
 
 type Instrument = {
   label: string
@@ -47,6 +48,9 @@ type SignalResult = {
   latestPrice: string
   changeLabel: string
   stages: StageResult[]
+  createdAt: number
+  expiryMinutes: number
+  entryPrice: number
 }
 
 type HistoryItem = {
@@ -56,6 +60,23 @@ type HistoryItem = {
   expiry: string
   agreement: string
   source: SourceKind
+}
+
+type GoldForecast = {
+  id: string
+  asset: string
+  symbol: string
+  direction: 'CALL' | 'PUT'
+  expiry: string
+  expiryMinutes: number
+  createdAt: number
+  resolveAt: number
+  entryPrice: number
+  entrySource: SourceKind
+  outcome: ForecastOutcome
+  exitPrice?: number
+  evaluatedAt?: number
+  note: string
 }
 
 const LIVE_INSTRUMENTS: Instrument[] = [
@@ -79,6 +100,9 @@ const OTC_INSTRUMENTS: Instrument[] = [
 
 const EXPIRIES = ['1m', '2m', '3m', '5m', '15m']
 const STAGE_NAMES = ['Wavelet', 'MAD', 'Kalman', 'PACF', 'EWMA', 'GARCH(1,1)', 'CUSUM', 'MTF']
+const GOLD_TRACK_KEY = 'cryptoanalys.goldForecasts.v1'
+const GOLD_EVAL_SYMBOL = 'PAXGUSDT'
+const GOLD_SYMBOLS = new Set(['PAXGUSDT', 'XAUUSD_OTC'])
 
 const mean = (values: number[]) =>
   values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : 0
@@ -94,6 +118,8 @@ const formatClock = (timestamp: number) =>
 
 const formatPrice = (price: number) =>
   price >= 100 ? price.toFixed(2) : price >= 1 ? price.toFixed(4) : price.toFixed(6)
+
+const isGoldInstrument = (symbol: string) => GOLD_SYMBOLS.has(symbol)
 
 const makeReturnSeries = (candles: Candle[]) =>
   candles.slice(1).map((candle, index) => {
@@ -352,10 +378,10 @@ const parseCandles = (raw: unknown[]): Candle[] =>
     }
   })
 
-const fetchLiveCandles = async (symbol: string) => {
+const fetchLiveCandles = async (symbol: string, limit = 180) => {
   const attempts = [
-    `/api/binance/api/v3/klines?symbol=${symbol}&interval=1m&limit=180`,
-    `https://data-api.binance.vision/api/v3/klines?symbol=${symbol}&interval=1m&limit=180`,
+    `/api/binance/api/v3/klines?symbol=${symbol}&interval=1m&limit=${limit}`,
+    `https://data-api.binance.vision/api/v3/klines?symbol=${symbol}&interval=1m&limit=${limit}`,
   ]
 
   let lastError = 'unknown live fetch failure'
@@ -376,6 +402,83 @@ const fetchLiveCandles = async (symbol: string) => {
   }
 
   throw new Error(lastError)
+}
+
+const loadGoldForecasts = (): GoldForecast[] => {
+  try {
+    const raw = localStorage.getItem(GOLD_TRACK_KEY)
+    if (!raw) {
+      return []
+    }
+    const parsed = JSON.parse(raw) as GoldForecast[]
+    return Array.isArray(parsed) ? parsed : []
+  } catch {
+    return []
+  }
+}
+
+const saveGoldForecasts = (forecasts: GoldForecast[]) => {
+  localStorage.setItem(GOLD_TRACK_KEY, JSON.stringify(forecasts.slice(0, 120)))
+}
+
+const findPriceNear = (candles: Candle[], targetTime: number) => {
+  if (!candles.length) {
+    return null
+  }
+
+  let best = candles[0]
+  let bestDistance = Math.abs(best.closeTime - targetTime)
+
+  for (const candle of candles) {
+    const distance = Math.abs(candle.closeTime - targetTime)
+    if (distance < bestDistance) {
+      best = candle
+      bestDistance = distance
+    }
+  }
+
+  // Accept only if within ~2 minutes of the requested resolve time.
+  if (bestDistance > 2 * 60_000) {
+    return null
+  }
+
+  return best.close
+}
+
+const scoreForecast = (
+  forecast: GoldForecast,
+  candles: Candle[],
+): Pick<GoldForecast, 'outcome' | 'exitPrice' | 'evaluatedAt' | 'note'> => {
+  const exitPrice = findPriceNear(candles, forecast.resolveAt)
+  if (exitPrice == null) {
+    return {
+      outcome: 'skip',
+      evaluatedAt: Date.now(),
+      note: 'Could not match a live gold candle near expiry; skipped from pass-rate.',
+    }
+  }
+
+  if (exitPrice === forecast.entryPrice) {
+    return {
+      outcome: 'skip',
+      exitPrice,
+      evaluatedAt: Date.now(),
+      note: 'Flat move at expiry; skipped from pass-rate.',
+    }
+  }
+
+  const won =
+    (forecast.direction === 'CALL' && exitPrice > forecast.entryPrice) ||
+    (forecast.direction === 'PUT' && exitPrice < forecast.entryPrice)
+
+  return {
+    outcome: won ? 'win' : 'loss',
+    exitPrice,
+    evaluatedAt: Date.now(),
+    note: forecast.symbol === 'XAUUSD_OTC'
+      ? 'OTC gold signal scored against live PAXG/USDT gold proxy after expiry.'
+      : 'Live gold signal scored against later PAXG/USDT candle after expiry.',
+  }
 }
 
 const buildSignal = (
@@ -423,6 +526,9 @@ const buildSignal = (
     latestPrice: formatPrice(price),
     changeLabel: `${change >= 0 ? '+' : ''}${change.toFixed(2)}% vs previous candle`,
     stages,
+    createdAt: signalTime,
+    expiryMinutes,
+    entryPrice: price,
   }
 }
 
@@ -435,13 +541,80 @@ function App() {
   const [history, setHistory] = useState<HistoryItem[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [goldForecasts, setGoldForecasts] = useState<GoldForecast[]>(() => loadGoldForecasts())
+  const [resolverNote, setResolverNote] = useState('Waiting for gold signals to expire.')
   const requestIdRef = useRef(0)
 
   useEffect(() => {
     setSelectedSymbol(instruments[0].symbol)
   }, [instruments])
 
+  useEffect(() => {
+    saveGoldForecasts(goldForecasts)
+  }, [goldForecasts])
+
   const selectedInstrument = instruments.find((instrument) => instrument.symbol === selectedSymbol) ?? instruments[0]
+
+  const goldStats = useMemo(() => {
+    const evaluated = goldForecasts.filter((item) => item.outcome === 'win' || item.outcome === 'loss')
+    const wins = evaluated.filter((item) => item.outcome === 'win').length
+    const losses = evaluated.filter((item) => item.outcome === 'loss').length
+    const pending = goldForecasts.filter((item) => item.outcome === 'pending').length
+    const skipped = goldForecasts.filter((item) => item.outcome === 'skip').length
+    const passRate = evaluated.length ? Math.round((wins / evaluated.length) * 100) : null
+    const oldest = evaluated.at(-1)?.createdAt ?? goldForecasts.at(-1)?.createdAt
+    const newest = evaluated[0]?.evaluatedAt ?? evaluated[0]?.createdAt
+
+    return {
+      wins,
+      losses,
+      pending,
+      skipped,
+      evaluated: evaluated.length,
+      passRate,
+      windowLabel: oldest
+        ? `${formatClock(oldest)} → ${formatClock(newest ?? Date.now())}`
+        : 'no evaluated gold signals yet',
+    }
+  }, [goldForecasts])
+
+  const trackGoldSignal = (nextSignal: SignalResult, instrument: Instrument, expiryValue: string) => {
+    if (!isGoldInstrument(instrument.symbol)) {
+      return
+    }
+    if (nextSignal.direction !== 'CALL' && nextSignal.direction !== 'PUT') {
+      return
+    }
+    if (!nextSignal.entryPrice || nextSignal.source === 'LIVE UNAVAILABLE') {
+      return
+    }
+
+    const createdAt = nextSignal.createdAt
+    const resolveAt = createdAt + nextSignal.expiryMinutes * 60_000
+    const forecast: GoldForecast = {
+      id: `${instrument.symbol}-${createdAt}-${nextSignal.direction}-${expiryValue}`,
+      asset: instrument.label,
+      symbol: instrument.symbol,
+      direction: nextSignal.direction,
+      expiry: expiryValue,
+      expiryMinutes: nextSignal.expiryMinutes,
+      createdAt,
+      resolveAt,
+      entryPrice: nextSignal.entryPrice,
+      entrySource: nextSignal.source,
+      outcome: 'pending',
+      note: instrument.symbol === 'XAUUSD_OTC'
+        ? 'Pending: OTC gold will be scored against live PAXG/USDT after expiry when candles are available.'
+        : 'Pending: live gold will be scored against later PAXG/USDT candles after expiry.',
+    }
+
+    setGoldForecasts((previous) => {
+      if (previous.some((item) => item.id === forecast.id)) {
+        return previous
+      }
+      return [forecast, ...previous].slice(0, 120)
+    })
+  }
 
   const recompute = async () => {
     const requestId = requestIdRef.current + 1
@@ -485,6 +658,9 @@ function App() {
               bias: 0,
               detail: 'live data unavailable for this request',
             })),
+            createdAt: Date.now(),
+            expiryMinutes: Number.parseInt(expiry, 10),
+            entryPrice: 0,
           })
           setError(sourceDetail)
           return
@@ -501,6 +677,7 @@ function App() {
 
       const nextSignal = buildSignal(candles, source, sourceDetail, selectedInstrument.label, expiry)
       setSignal(nextSignal)
+      trackGoldSignal(nextSignal, selectedInstrument, expiry)
       setHistory((previous) => [
         {
           stamp: formatClock(Date.now()),
@@ -522,6 +699,46 @@ function App() {
   useEffect(() => {
     void recompute()
   }, [selectedSymbol, expiry, market])
+
+  const goldForecastsRef = useRef(goldForecasts)
+  goldForecastsRef.current = goldForecasts
+
+  useEffect(() => {
+    const run = async () => {
+      const current = goldForecastsRef.current
+      const pending = current.filter((item) => item.outcome === 'pending' && Date.now() >= item.resolveAt)
+      if (!pending.length) {
+        setResolverNote(current.some((item) => item.outcome === 'pending')
+          ? 'Gold forecasts pending until their expiry windows close.'
+          : 'No pending gold forecasts to resolve.')
+        return
+      }
+
+      try {
+        const candles = await fetchLiveCandles(GOLD_EVAL_SYMBOL, 240)
+        setGoldForecasts((previous) =>
+          previous.map((item) => {
+            if (item.outcome !== 'pending' || Date.now() < item.resolveAt) {
+              return item
+            }
+            const scored = scoreForecast(item, candles)
+            return { ...item, ...scored }
+          }),
+        )
+        setResolverNote(`Resolved ${pending.length} gold forecast(s) against live ${GOLD_EVAL_SYMBOL} candles.`)
+      } catch (resolveError) {
+        setResolverNote(
+          `Could not resolve gold forecasts yet (${resolveError instanceof Error ? resolveError.message : 'unknown error'}).`,
+        )
+      }
+    }
+
+    void run()
+    const timer = window.setInterval(() => {
+      void run()
+    }, 15_000)
+    return () => window.clearInterval(timer)
+  }, [])
 
   return (
     <main className="app">
@@ -623,6 +840,50 @@ function App() {
         ) : null}
 
         {error ? <p className="errorText">{error}</p> : null}
+      </section>
+
+      <section className="panel goldRate">
+        <h2>Gold model pass-rate</h2>
+        <div className="signal">
+          <div>
+            <p className="k">Pass-rate</p>
+            <p className="v">{goldStats.passRate == null ? 'n/a' : `${goldStats.passRate}%`}</p>
+          </div>
+          <div>
+            <p className="k">Wins / evaluated</p>
+            <p className="v mono">{goldStats.wins} / {goldStats.evaluated}</p>
+          </div>
+          <div>
+            <p className="k">Pending</p>
+            <p className="v mono">{goldStats.pending}</p>
+          </div>
+          <div>
+            <p className="k">Skipped</p>
+            <p className="v mono">{goldStats.skipped}</p>
+          </div>
+        </div>
+        <p className="goldMeta">
+          Sample size: {goldStats.evaluated} evaluated gold CALL/PUT signals.
+          Window: {goldStats.windowLabel}.
+        </p>
+        <p className="goldMeta">
+          This is the model pass-rate on evaluated gold signals only (wins ÷ evaluated), not a guaranteed future winrate.
+          Outcomes are checked after each signal expiry against later live PAXG/USDT gold-proxy candles.
+          NO TRADE and flat/unmatched candles are excluded from the rate.
+        </p>
+        <p className="goldMeta">{resolverNote}</p>
+        <ul className="goldList">
+          {goldForecasts.slice(0, 8).map((item) => (
+            <li key={item.id}>
+              <span>{formatClock(item.createdAt)}</span>
+              <span>{item.asset}</span>
+              <span>{item.direction}</span>
+              <span>{item.expiry}</span>
+              <span>{item.outcome.toUpperCase()}</span>
+              <span>{item.exitPrice == null ? '—' : formatPrice(item.exitPrice)}</span>
+            </li>
+          ))}
+        </ul>
       </section>
 
       <section className="pipeline">
