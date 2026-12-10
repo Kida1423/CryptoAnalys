@@ -141,8 +141,23 @@ button:disabled {
   font-size: 15px;
 }
 
+.checksSummary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  align-items: baseline;
+  margin-bottom: 10px;
+  color: #9bb0c8;
+  font-size: 14px;
+}
+
+.checksSummary strong {
+  font-size: 20px;
+}
+
 .pipeline ul,
-.history ul {
+.history ul,
+.checksPanel ul {
   list-style: none;
   margin: 0;
   padding: 0;

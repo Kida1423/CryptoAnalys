@@ -6,18 +6,38 @@ import profileImage from './assets/site-profile.png'
 
 type MarketMode = 'live' | 'otc'
 type AppLanguage = 'ru' | 'en'
-type SignalMode = 'strict' | 'light'
+type SignalMode = 'strict' | 'light' | 'forced'
 type ProfileSettings = {
   language: AppLanguage
   timezone: string
   extraDelaySec: number
   showPercentages: boolean
+  showHigherLower: boolean
 }
 type Direction = 'CALL' | 'PUT' | 'NO TRADE'
 type StageLean = 'CALL' | 'PUT' | 'NEUTRAL'
+type CheckLean = 'HIGHER' | 'LOWER' | 'SIDEWAYS'
 type SourceKind = 'LIVE DATA' | 'DEMO/SYNTHETIC' | 'LIVE UNAVAILABLE'
 type StageStatus = 'pass' | 'soft' | 'fail'
 type ForecastOutcome = 'pending' | 'win' | 'loss' | 'skip'
+
+type FableCheck = {
+  name: string
+  lean: CheckLean
+  score: number
+  detail: string
+}
+
+type EightChecksResult = {
+  checks: FableCheck[]
+  sideways: boolean
+  higherVotes: number
+  lowerVotes: number
+  directionalVotes: number
+  consensusLean: CheckLean
+  consensusLabel: string
+  netScore: number
+}
 
 type FeedKind = 'binance' | 'yahoo' | 'synthetic'
 
@@ -61,6 +81,7 @@ type EntryFilters = {
 
 type SignalResult = {
   direction: Direction
+  binaryLabel: 'HIGHER' | 'LOWER' | null
   agreement: number
   signalTime: string
   entryWindow: string
@@ -74,6 +95,7 @@ type SignalResult = {
   candleCount: number
   filterSummary: string
   stages: StageResult[]
+  checks: EightChecksResult
   createdAt: number
   expiryMinutes: number
   entryPrice: number
@@ -135,6 +157,7 @@ const DEFAULT_PROFILE: ProfileSettings = {
   timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
   extraDelaySec: 0,
   showPercentages: true,
+  showHigherLower: true,
 }
 
 const TIMEZONE_OPTIONS = [
@@ -156,6 +179,7 @@ const loadProfile = (): ProfileSettings => {
       timezone: typeof parsed.timezone === 'string' && parsed.timezone ? parsed.timezone : DEFAULT_PROFILE.timezone,
       extraDelaySec: Number.isFinite(Number(parsed.extraDelaySec)) ? Math.max(0, Math.min(300, Number(parsed.extraDelaySec))) : 0,
       showPercentages: parsed.showPercentages !== false,
+      showHigherLower: parsed.showHigherLower !== false,
     }
   } catch {
     return { ...DEFAULT_PROFILE }
@@ -181,10 +205,13 @@ const copy = (language: AppLanguage) =>
         timezone: 'Timezone',
         delay: 'Extra delay (sec)',
         showPct: 'Show agreement %',
+        showHL: 'Show HIGHER/LOWER labels',
         signalTime: 'Signal time',
         entryWindow: 'Expiry window',
         history: 'Recompute history',
         pipeline: '8-stage pipeline',
+        checks: '8 checks',
+        sideways: 'Sideways filter',
       }
     : {
         title: 'Прозрачный сигнал по последним свечам',
@@ -199,10 +226,13 @@ const copy = (language: AppLanguage) =>
         timezone: 'Таймзона',
         delay: 'Extra delay (сек)',
         showPct: 'Показывать agreement %',
+        showHL: 'Показывать HIGHER/LOWER',
         signalTime: 'Время сигнала',
         entryWindow: 'Окно экспирации',
         history: 'История пересчётов',
         pipeline: '8-stage pipeline',
+        checks: '8 checks',
+        sideways: 'Фильтр флэта',
       }
 
 const STAGE_NAMES = ['Wavelet', 'MAD', 'Kalman', 'PACF', 'EWMA', 'GARCH(1,1)', 'CUSUM', 'MTF']
@@ -292,6 +322,226 @@ const computeAtr = (candles: Candle[], period = 14) => {
     return mean(ranges) || 0
   }
   return mean(ranges.slice(-period))
+}
+
+const computeEmaSeries = (values: number[], period: number) => {
+  if (!values.length) {
+    return [] as number[]
+  }
+  const alpha = 2 / (period + 1)
+  const series: number[] = []
+  let ema = values[0]
+  for (const value of values) {
+    ema = alpha * value + (1 - alpha) * ema
+    series.push(ema)
+  }
+  return series
+}
+
+const computeRsi = (closes: number[], period = 21) => {
+  if (closes.length <= period) {
+    return 50
+  }
+  let gains = 0
+  let losses = 0
+  for (let index = closes.length - period; index < closes.length; index += 1) {
+    const change = closes[index] - closes[index - 1]
+    if (change >= 0) {
+      gains += change
+    } else {
+      losses -= change
+    }
+  }
+  const avgGain = gains / period
+  const avgLoss = losses / period
+  if (avgLoss === 0) {
+    return 100
+  }
+  const rs = avgGain / avgLoss
+  return 100 - 100 / (1 + rs)
+}
+
+const leanFromScore = (score: number, deadband = 0.08): CheckLean => {
+  if (Math.abs(score) < deadband) {
+    return 'SIDEWAYS'
+  }
+  return score > 0 ? 'HIGHER' : 'LOWER'
+}
+
+const emptyEightChecks = (): EightChecksResult => ({
+  checks: [],
+  sideways: true,
+  higherVotes: 0,
+  lowerVotes: 0,
+  directionalVotes: 0,
+  consensusLean: 'SIDEWAYS',
+  consensusLabel: '0 of 8 · SIDEWAYS',
+  netScore: 0,
+})
+
+const computeEightChecks = (candles: Candle[], expiry: string): EightChecksResult => {
+  if (candles.length < 30) {
+    return emptyEightChecks()
+  }
+
+  const closes = candles.map((candle) => candle.close)
+  const highs = candles.map((candle) => candle.high)
+  const lows = candles.map((candle) => candle.low)
+  const lastClose = closes.at(-1) ?? 0
+  const atr = computeAtr(candles, 14) || lastClose * 0.001
+  const expiryMinutes = Math.max(1, Number.parseInt(expiry, 10) || 3)
+
+  // 1) Trend 1h — slope of last ~60 1m closes vs ATR
+  const trendWindow = closes.slice(-60)
+  const trendStart = trendWindow[0] ?? lastClose
+  const trendScore = clamp((lastClose - trendStart) / (atr * 4 || 1), -1, 1)
+
+  // 2) Support — distance from recent swing low / mid-range position
+  const lookback = Math.min(48, lows.length)
+  const recentLows = lows.slice(-lookback)
+  const recentHighs = highs.slice(-lookback)
+  const support = Math.min(...recentLows)
+  const resistance = Math.max(...recentHighs)
+  const range = Math.max(resistance - support, atr)
+  const distToSupport = (lastClose - support) / range
+  const distToResistance = (resistance - lastClose) / range
+  const supportScore = clamp((distToResistance - distToSupport) * 0.9, -1, 1)
+
+  // 3) Move over expiry window — net close change across last expiryMinutes candles
+  const moveStart = closes.at(-(expiryMinutes + 1)) ?? closes[0]
+  const moveScore = clamp((lastClose - moveStart) / (atr * Math.sqrt(expiryMinutes) || 1), -1, 1)
+
+  // 4) Market speed — abs velocity of last few candles, signed by direction
+  const speedSpan = Math.min(5, closes.length - 1)
+  const speedMove = lastClose - (closes.at(-(speedSpan + 1)) ?? lastClose)
+  const speedAbs = Math.abs(speedMove) / (atr || 1)
+  const speedScore = clamp(Math.sign(speedMove || 0) * clamp(speedAbs / 1.4, 0, 1), -1, 1)
+
+  // 5) Momentum — rate of change over 14 bars
+  const momLook = Math.min(14, closes.length - 1)
+  const momBase = closes.at(-(momLook + 1)) ?? lastClose
+  const momScore = clamp(((lastClose - momBase) / (momBase || 1)) / 0.004, -1, 1)
+
+  // 6) EMA 50/200
+  const ema50 = computeEmaSeries(closes, 50)
+  const ema200 = computeEmaSeries(closes, Math.min(200, Math.max(50, closes.length - 1)))
+  const ema50Now = ema50.at(-1) ?? lastClose
+  const ema200Now = ema200.at(-1) ?? lastClose
+  const emaSpread = (ema50Now - ema200Now) / (atr * 3 || 1)
+  const priceVsEma = (lastClose - ema50Now) / (atr * 2 || 1)
+  const emaScore = clamp(emaSpread * 0.65 + priceVsEma * 0.35, -1, 1)
+
+  // 7) Price at level — near support → bounce HIGHER, near resistance → LOWER
+  const nearSupport = distToSupport <= 0.18
+  const nearResistance = distToResistance <= 0.18
+  let levelScore = 0
+  if (nearSupport && !nearResistance) {
+    levelScore = 0.7
+  } else if (nearResistance && !nearSupport) {
+    levelScore = -0.7
+  } else if (nearSupport && nearResistance) {
+    levelScore = 0
+  } else {
+    levelScore = clamp((0.5 - distToSupport) * 0.5, -0.35, 0.35)
+  }
+
+  // 8) RSI 21
+  const rsi = computeRsi(closes, 21)
+  const rsiScore = clamp((rsi - 50) / 25, -1, 1)
+
+  const checks: FableCheck[] = [
+    {
+      name: 'Trend 1h',
+      lean: leanFromScore(trendScore, 0.12),
+      score: trendScore,
+      detail: `1h net ${(trendScore >= 0 ? '+' : '')}${(trendScore * 100).toFixed(0)} vs ATR`,
+    },
+    {
+      name: 'Support',
+      lean: leanFromScore(supportScore, 0.1),
+      score: supportScore,
+      detail: `range pos support ${(distToSupport * 100).toFixed(0)}% / resist ${(distToResistance * 100).toFixed(0)}%`,
+    },
+    {
+      name: 'Move over expiry window',
+      lean: leanFromScore(moveScore, 0.1),
+      score: moveScore,
+      detail: `last ${expiryMinutes}m move ${(moveScore >= 0 ? '+' : '')}${(moveScore * 100).toFixed(0)} ATR-norm`,
+    },
+    {
+      name: 'Market speed',
+      lean: leanFromScore(speedScore, 0.12),
+      score: speedScore,
+      detail: `speed ${speedAbs.toFixed(2)}×ATR ${speedScore >= 0 ? 'up' : 'down'}`,
+    },
+    {
+      name: 'Momentum',
+      lean: leanFromScore(momScore, 0.1),
+      score: momScore,
+      detail: `ROC(${momLook}) ${(((lastClose - momBase) / (momBase || 1)) * 100).toFixed(2)}%`,
+    },
+    {
+      name: 'EMA 50/200',
+      lean: leanFromScore(emaScore, 0.08),
+      score: emaScore,
+      detail: `EMA50 ${ema50Now >= ema200Now ? '>' : '<'} EMA200 · price ${lastClose >= ema50Now ? 'above' : 'below'} EMA50`,
+    },
+    {
+      name: 'Price at level',
+      lean: leanFromScore(levelScore, 0.15),
+      score: levelScore,
+      detail: nearSupport
+        ? 'near support (bounce bias)'
+        : nearResistance
+          ? 'near resistance (fade bias)'
+          : 'mid-range',
+    },
+    {
+      name: 'RSI 21',
+      lean: leanFromScore(rsiScore, 0.12),
+      score: rsiScore,
+      detail: `RSI(21)=${rsi.toFixed(1)}`,
+    },
+  ]
+
+  // Sideways filter: flat 1h trend + low speed + RSI mid + choppy range position
+  const returns = makeReturnSeries(candles).slice(-30)
+  const absRet = mean(returns.map((value) => Math.abs(value)))
+  const sideways =
+    Math.abs(trendScore) < 0.14 &&
+    speedAbs < 0.55 &&
+    rsi > 42 &&
+    rsi < 58 &&
+    absRet < 0.0009
+
+  const higherVotes = checks.filter((check) => check.lean === 'HIGHER').length
+  const lowerVotes = checks.filter((check) => check.lean === 'LOWER').length
+  const directionalVotes = Math.max(higherVotes, lowerVotes)
+  const netScore = checks.reduce((sum, check) => sum + check.score, 0) / checks.length
+  let consensusLean: CheckLean = 'SIDEWAYS'
+  if (!sideways && higherVotes !== lowerVotes) {
+    consensusLean = higherVotes > lowerVotes ? 'HIGHER' : 'LOWER'
+  } else if (!sideways && Math.abs(netScore) >= 0.08) {
+    consensusLean = netScore > 0 ? 'HIGHER' : 'LOWER'
+  } else if (sideways) {
+    consensusLean = 'SIDEWAYS'
+  } else if (higherVotes > 0 || lowerVotes > 0) {
+    consensusLean = higherVotes >= lowerVotes ? 'HIGHER' : 'LOWER'
+  }
+
+  const ofCount = consensusLean === 'SIDEWAYS' ? Math.max(higherVotes, lowerVotes) : directionalVotes
+  const consensusLabel = `${ofCount} of 8 · ${consensusLean}`
+
+  return {
+    checks,
+    sideways,
+    higherVotes,
+    lowerVotes,
+    directionalVotes,
+    consensusLean,
+    consensusLabel,
+    netScore,
+  }
 }
 
 const evaluateEntryFilters = (candles: Candle[], expiry: string): EntryFilters => {
@@ -851,6 +1101,7 @@ const buildSignal = (
 ): SignalResult => {
   const stages = computeAnalysis(candles, expiry)
   const filters = evaluateEntryFilters(candles, expiry)
+  const checks = computeEightChecks(candles, expiry)
   const bullish = stages.filter((stage) => stage.bias > 0.08 && stage.lean === 'CALL').length
   const bearish = stages.filter((stage) => stage.bias < -0.08 && stage.lean === 'PUT').length
   const leanCall = stages.filter((stage) => stage.lean === 'CALL').length
@@ -866,7 +1117,27 @@ const buildSignal = (
   const contextClear = filters.volBandOk && filters.spikeOk && filters.slopeOk && filters.chopOk && filters.mtfHardOk
   let direction: Direction = 'NO TRADE'
 
-  if (signalMode === 'strict') {
+  if (signalMode === 'forced') {
+    // Forced / Always direction: never NO TRADE — pick CALL/PUT from checks + stage leans.
+    const stageNet = stages.reduce((sum, stage) => sum + stage.bias, 0)
+    const forcedScore = checks.netScore * 0.65 + (stageNet / Math.max(1, stages.length)) * 0.35
+    const checkLean = checks.higherVotes === checks.lowerVotes
+      ? forcedScore >= 0
+        ? 'HIGHER'
+        : 'LOWER'
+      : checks.higherVotes > checks.lowerVotes
+        ? 'HIGHER'
+        : 'LOWER'
+    if (checkLean === 'HIGHER' || (checkLean !== 'LOWER' && forcedScore >= 0)) {
+      direction = 'CALL'
+    } else {
+      direction = 'PUT'
+    }
+    // Tie-break with classic leans if scores are tiny.
+    if (Math.abs(forcedScore) < 0.02 && leanCall !== leanPut) {
+      direction = leanCall > leanPut ? 'CALL' : 'PUT'
+    }
+  } else if (signalMode === 'strict') {
     const coreCall = wavelet?.lean === 'CALL' && kalman?.lean === 'CALL' && mtf?.lean === 'CALL'
     const corePut = wavelet?.lean === 'PUT' && kalman?.lean === 'PUT' && mtf?.lean === 'PUT'
     const strongCall =
@@ -918,16 +1189,31 @@ const buildSignal = (
   }
 
   const directionalCount = direction === 'CALL' ? Math.max(bullish, leanCall) : direction === 'PUT' ? Math.max(bearish, leanPut) : Math.max(bullish, bearish, leanCall, leanPut)
-  const rawAgreement = ((directionalCount * 0.5 + (contextClear ? 2.5 : 0) + (8 - blockers) * 0.25 - softs * 0.25) / 8) * 100
-  const agreement = clamp(Math.round(rawAgreement), 35, 96)
+  const checkBoost =
+    direction === 'CALL'
+      ? checks.higherVotes
+      : direction === 'PUT'
+        ? checks.lowerVotes
+        : checks.directionalVotes
+  const rawAgreement =
+    signalMode === 'forced'
+      ? ((checkBoost + (8 - blockers) * 0.35 + Math.abs(checks.netScore) * 4) / 12) * 100
+      : ((directionalCount * 0.5 + (contextClear ? 2.5 : 0) + (8 - blockers) * 0.25 - softs * 0.25) / 8) * 100
+  const agreement = clamp(Math.round(rawAgreement), signalMode === 'forced' ? 40 : 35, 96)
   const minAgreement = signalMode === 'strict' ? STRICT_MIN_AGREEMENT : LIGHT_MIN_AGREEMENT
 
-  if (direction !== 'NO TRADE' && agreement < minAgreement) {
-    direction = 'NO TRADE'
+  if (signalMode !== 'forced') {
+    if (direction !== 'NO TRADE' && agreement < minAgreement) {
+      direction = 'NO TRADE'
+    }
+    if (signalMode === 'strict' && direction !== 'NO TRADE' && (!contextClear || criticalFail || blockers > 0 || softs > 0)) {
+      direction = 'NO TRADE'
+    }
   }
-  if (signalMode === 'strict' && direction !== 'NO TRADE' && (!contextClear || criticalFail || blockers > 0 || softs > 0)) {
-    direction = 'NO TRADE'
-  }
+
+  const binaryLabel: 'HIGHER' | 'LOWER' | null =
+    direction === 'CALL' ? 'HIGHER' : direction === 'PUT' ? 'LOWER' : null
+
   const now = Date.now()
   const expiryMinutes = Number.parseInt(expiry, 10)
   const signalAt = now + profile.extraDelaySec * 1000
@@ -938,9 +1224,14 @@ const buildSignal = (
   const price = latest?.close ?? 0
   const change = previous ? ((price - previous.close) / previous.close) * 100 : 0
   const entryWindowSec = Math.max(0, Math.round((resolveAt - now) / 1000))
+  const filterSummary =
+    signalMode === 'forced'
+      ? `Forced direction · ${checks.consensusLabel}${checks.sideways ? ' · sideways filter ON (still forced)' : ''}`
+      : filters.summary
 
   return {
     direction,
+    binaryLabel,
     agreement,
     signalTime: `${formatInTimezone(signalAt, profile.timezone)} (+${profile.extraDelaySec}s delay)`,
     entryWindow: `${entryWindowSec} sec (${expiryMinutes}m expiry)`,
@@ -949,11 +1240,12 @@ const buildSignal = (
     lastUpdateLabel: `${formatClock(lastUpdate)} last closed candle`,
     fetchedAtLabel: `${formatClock(now)} recomputed from latest candles`,
     candleCount: candles.length,
-    filterSummary: filters.summary,
+    filterSummary,
     marketLabel: instrumentLabel,
     latestPrice: formatPrice(price),
     changeLabel: `${change >= 0 ? '+' : ''}${change.toFixed(2)}% vs previous candle`,
     stages,
+    checks,
     createdAt: signalAt,
     expiryMinutes,
     entryPrice: price,
@@ -970,6 +1262,11 @@ const isHighQualitySignal = (signal: SignalResult, signalMode: SignalMode) => {
   }
   if (signal.source === 'LIVE UNAVAILABLE') {
     return false
+  }
+
+  if (signalMode === 'forced') {
+    // Forced always emits a direction; notify when check consensus is not empty/sideways-only noise.
+    return signal.checks.directionalVotes >= 4 || Math.abs(signal.checks.netScore) >= 0.12
   }
 
   const minAgreement = signalMode === 'strict' ? STRICT_MIN_AGREEMENT : LIGHT_MIN_AGREEMENT
@@ -1201,20 +1498,24 @@ function App() {
 
   const renderCompactMarkup = (current: SignalResult | null) => {
     const direction = current?.direction ?? '—'
+    const binary =
+      profile.showHigherLower && current?.binaryLabel ? ` · ${current.binaryLabel}` : ''
     const agreement = current ? `${current.agreement}%` : '—'
     const source = current?.source ?? '—'
     const asset = current?.marketLabel ?? selectedInstrument.label
     const filters = current?.filterSummary ?? 'waiting'
+    const checksLabel = current?.checks.consensusLabel ?? '—'
     return `
       <div class="mini">
         <div class="mini-title">CryptoAnalys · pinned</div>
         <div class="mini-asset">${asset}</div>
-        <div class="mini-dir ${direction === 'CALL' ? 'call' : direction === 'PUT' ? 'put' : 'neutral'}">${direction}</div>
+        <div class="mini-dir ${direction === 'CALL' ? 'call' : direction === 'PUT' ? 'put' : 'neutral'}">${direction}${binary}</div>
         <div class="mini-row"><span>Agreement</span><strong>${agreement}</strong></div>
+        <div class="mini-row"><span>8 checks</span><strong>${checksLabel}</strong></div>
         <div class="mini-row"><span>Source</span><strong>${source}</strong></div>
         <div class="mini-row"><span>Expiry</span><strong>${expiry}</strong></div>
         <div class="mini-filters">${filters}</div>
-        <div class="mini-note">Precision-first · not a guaranteed winrate</div>
+        <div class="mini-note">${signalMode === 'forced' ? 'Forced direction · always LONG/SHORT' : 'Precision-first · not a guaranteed winrate'}</div>
       </div>
     `
   }
@@ -1303,6 +1604,8 @@ function App() {
               })),
               filterSummary: 'recomputing...',
               direction: 'NO TRADE',
+              binaryLabel: null,
+              checks: emptyEightChecks(),
             }
           : previous,
     )
@@ -1326,6 +1629,7 @@ function App() {
           sourceDetail = `Live fetch failed (${liveError instanceof Error ? liveError.message : 'unknown error'}). No synthetic fallback is used in Live mode.`
           setSignal({
             direction: 'NO TRADE',
+            binaryLabel: null,
             agreement: 0,
             signalTime: `${formatClock(Date.now())} (local browser time)`,
             entryWindow: 'n/a',
@@ -1345,6 +1649,7 @@ function App() {
               bias: 0,
               detail: 'live data unavailable for this request',
             })),
+            checks: emptyEightChecks(),
             createdAt: Date.now(),
             expiryMinutes: Number.parseInt(expiry, 10),
             entryPrice: 0,
@@ -1528,12 +1833,15 @@ function App() {
             >
               <option value="strict">Strict (selective)</option>
               <option value="light">Light (more forecasts)</option>
+              <option value="forced">Forced / Always direction</option>
             </select>
           </label>
           <span className="monitorMeta">
             {signalMode === 'strict'
               ? `Strict: agreement ≥ ${STRICT_MIN_AGREEMENT}%, 0 fails/softs, Wavelet+Kalman+MTF aligned, context filters clear. Prefers NO TRADE.`
-              : `Light: looser gates (agreement ≥ ${LIGHT_MIN_AGREEMENT}%, ≤2 fails, partial lean). More CALL/PUT, still not a guaranteed winrate.`}
+              : signalMode === 'light'
+                ? `Light: looser gates (agreement ≥ ${LIGHT_MIN_AGREEMENT}%, ≤2 fails, partial lean). More CALL/PUT, still not a guaranteed winrate.`
+                : 'Forced / Always direction: never NO TRADE — always LONG/SHORT (CALL/PUT) from 8-check + stage net score. Still not a guaranteed winrate.'}
           </span>
         </div>
 
@@ -1562,7 +1870,13 @@ function App() {
             Auto-monitor selected pair
           </label>
           <span className="monitorMeta">
-            Checks every {MONITOR_INTERVAL_MS / 1000}s · {signalMode === 'strict' ? `strict gates ≥ ${STRICT_MIN_AGREEMENT}%` : `light gates ≥ ${LIGHT_MIN_AGREEMENT}%`} · cooldown {MONITOR_COOLDOWN_MS / 1000}s
+            Checks every {MONITOR_INTERVAL_MS / 1000}s ·{' '}
+            {signalMode === 'strict'
+              ? `strict gates ≥ ${STRICT_MIN_AGREEMENT}%`
+              : signalMode === 'light'
+                ? `light gates ≥ ${LIGHT_MIN_AGREEMENT}%`
+                : 'forced: always CALL/PUT when data loads'}{' '}
+            · cooldown {MONITOR_COOLDOWN_MS / 1000}s
           </span>
           <span className="monitorMeta">{monitorStatus}</span>
           <span className="monitorMeta">Notification permission: {notificationPermission}</span>
@@ -1605,7 +1919,13 @@ function App() {
               <span>{signal.lastUpdateLabel}</span>
               <span>{signal.fetchedAtLabel}</span>
               <span>Candles used: {signal.candleCount} x 1m</span>
-              <span>{signalMode === 'strict' ? 'Strict mode: selective NO TRADE unless strong confluence' : 'Light mode: more CALL/PUT, looser gates'}</span>
+              <span>
+                {signalMode === 'strict'
+                  ? 'Strict mode: selective NO TRADE unless strong confluence'
+                  : signalMode === 'light'
+                    ? 'Light mode: more CALL/PUT, looser gates'
+                    : 'Forced / Always direction: never skips — CALL/PUT only'}
+              </span>
               <span>{signal.filterSummary}</span>
             </div>
 
@@ -1614,6 +1934,13 @@ function App() {
                 <p className="k">Direction</p>
                 <p className={`v ${signal.direction === 'CALL' ? 'call' : signal.direction === 'PUT' ? 'put' : 'neutral'}`}>
                   {signal.direction}
+                  {profile.showHigherLower && signal.binaryLabel ? ` · ${signal.binaryLabel}` : ''}
+                </p>
+              </div>
+              <div>
+                <p className="k">8 checks</p>
+                <p className={`v ${signal.checks.consensusLean === 'HIGHER' ? 'call' : signal.checks.consensusLean === 'LOWER' ? 'put' : 'neutral'}`}>
+                  {signal.checks.consensusLabel}
                 </p>
               </div>
               <div>
@@ -1699,6 +2026,66 @@ function App() {
         </ul>
       </section>
 
+      <section className="pipeline checksPanel">
+        <h2>{t.checks}</h2>
+        <div className="checksSummary">
+          <strong className={signal?.checks.consensusLean === 'HIGHER' ? 'call' : signal?.checks.consensusLean === 'LOWER' ? 'put' : 'neutral'}>
+            {signal?.checks.consensusLabel ?? '— of 8 · waiting'}
+          </strong>
+          <span>
+            {t.sideways}:{' '}
+            {signal
+              ? signal.checks.sideways
+                ? profile.language === 'en'
+                  ? 'ON (range / flat)'
+                  : 'ВКЛ (флэт / range)'
+                : profile.language === 'en'
+                  ? 'OFF'
+                  : 'ВЫКЛ'
+              : '—'}
+          </span>
+          <span>
+            HIGHER {signal?.checks.higherVotes ?? 0} · LOWER {signal?.checks.lowerVotes ?? 0}
+          </span>
+        </div>
+        <ul>
+          {(signal?.checks.checks?.length
+            ? signal.checks.checks
+            : [
+                'Trend 1h',
+                'Support',
+                'Move over expiry window',
+                'Market speed',
+                'Momentum',
+                'EMA 50/200',
+                'Price at level',
+                'RSI 21',
+              ].map((name) => ({
+                name,
+                lean: 'SIDEWAYS' as CheckLean,
+                score: 0,
+                detail: 'waiting for calculation',
+              }))
+          ).map((check, idx) => (
+            <li key={check.name}>
+              <div>
+                <span>{idx + 1}. {check.name}</span>
+                <small>{check.detail}</small>
+              </div>
+              <div className="stageTags">
+                <span
+                  className={`tag ${
+                    check.lean === 'HIGHER' ? 'call' : check.lean === 'LOWER' ? 'put' : 'neutral'
+                  }`}
+                >
+                  {check.lean}
+                </span>
+              </div>
+            </li>
+          ))}
+        </ul>
+      </section>
+
       <section className="pipeline">
         <h2>{t.pipeline}</h2>
         <ul>
@@ -1724,6 +2111,11 @@ function App() {
                   }`}
                 >
                   {stage.lean}
+                  {profile.showHigherLower && stage.lean === 'CALL'
+                    ? ' · HIGHER'
+                    : profile.showHigherLower && stage.lean === 'PUT'
+                      ? ' · LOWER'
+                      : ''}
                 </span>
               </div>
             </li>
@@ -1783,8 +2175,19 @@ function App() {
           />
           {t.showPct}
         </label>
+        <label className="monitorToggle">
+          <input
+            type="checkbox"
+            checked={profile.showHigherLower}
+            onChange={(event) =>
+              setProfile((prev) => ({ ...prev, showHigherLower: event.target.checked }))
+            }
+          />
+          {t.showHL}
+        </label>
         <p className="monitorMeta">
           Signal time uses timezone + extra delay. Expiry window matches gold pass-rate resolve horizon (delay + expiry minutes).
+          CALL = HIGHER / LONG, PUT = LOWER / SHORT.
         </p>
         <div className="gallery">
           <img src={signalImage} alt="Signal layout reference" />
@@ -1818,7 +2221,8 @@ function App() {
         <p>
           Если live-запрос не проходит, интерфейс показывает LIVE UNAVAILABLE и не подменяет его synthetic-данными.
         </p>
-        <p>Auto-monitor сохраняет метки LIVE DATA / DEMO/SYNTHETIC; в Strict mode уведомляет только о строгих CALL/PUT, в Light — о более частых qualifying сигналах.</p>
+        <p>Auto-monitor сохраняет метки LIVE DATA / DEMO/SYNTHETIC; Strict — только строгие CALL/PUT; Light — чаще; Forced / Always direction — всегда CALL/PUT (без NO TRADE), уведомляет при достаточном консенсусе 8 checks.</p>
+        <p>Панель «8 checks» считает Trend 1h, Support, Move over expiry, Market speed, Momentum, EMA 50/200, Price at level, RSI 21 + sideways filter по свечам; консенсус вида «6 of 8 · LOWER».</p>
         <p>Live FX/Gold: Yahoo public chart 1m (EURUSD=X, GC=F, DX-Y.NYB) через Vite proxy. Crypto: Binance Vision. PAXG остаётся optional tokenized gold proxy. XAUUSD=X на Yahoo недоступен (404); GC=F — COMEX futures, не spot XAU.</p>
         <p>Сервис не запрашивает логин и пароль от брокера.</p>
       </footer>
