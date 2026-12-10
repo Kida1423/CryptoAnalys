@@ -22,7 +22,7 @@ Or: `npm run preview` (Vite preview also proxies `/api/yahoo` and `/api/binance`
 
 ## How to use
 
-1. Choose **Live** or **OTC (demo)**, instrument, and expiry.
+1. Choose **Live** or **OTC (demo)**, instrument, and expiry (`5s`, `15s`, `1m`…`15m` — including FX).
 2. Pick **Signal mode**:
    - **Strict** — selective; prefers NO TRADE unless strong confluence.
    - **Light** — more CALL/PUT, looser gates.

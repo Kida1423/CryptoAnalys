@@ -97,7 +97,8 @@ type SignalResult = {
   stages: StageResult[]
   checks: EightChecksResult
   createdAt: number
-  expiryMinutes: number
+  expirySeconds: number
+  expiryLabel: string
   entryPrice: number
 }
 
@@ -116,7 +117,7 @@ type GoldForecast = {
   symbol: string
   direction: 'CALL' | 'PUT'
   expiry: string
-  expiryMinutes: number
+  expirySeconds: number
   createdAt: number
   resolveAt: number
   entryPrice: number
@@ -149,7 +150,37 @@ const OTC_INSTRUMENTS: Instrument[] = [
   { label: 'AUD/CAD OTC', symbol: 'AUDCAD_OTC', sourceNote: 'Synthetic OTC demo candles', feed: 'synthetic' },
 ]
 
-const EXPIRIES = ['1m', '2m', '3m', '5m', '15m']
+const EXPIRIES = ['5s', '15s', '1m', '2m', '3m', '5m', '15m'] as const
+
+type ExpiryInfo = {
+  label: string
+  seconds: number
+  /** 1m candle bars spanned (fractional for sub-minute). */
+  bars: number
+}
+
+const parseExpiry = (expiry: string): ExpiryInfo => {
+  const raw = (expiry || '3m').trim().toLowerCase()
+  if (raw.endsWith('s')) {
+    const seconds = Math.max(1, Number.parseInt(raw, 10) || 5)
+    return { label: `${seconds}s`, seconds, bars: seconds / 60 }
+  }
+  if (raw.endsWith('m')) {
+    const minutes = Math.max(1, Number.parseInt(raw, 10) || 3)
+    return { label: `${minutes}m`, seconds: minutes * 60, bars: minutes }
+  }
+  // Bare number → minutes (legacy)
+  const minutes = Math.max(1, Number.parseInt(raw, 10) || 3)
+  return { label: `${minutes}m`, seconds: minutes * 60, bars: minutes }
+}
+
+const higherTfBucketForExpiry = (expiry: string) => {
+  const { seconds } = parseExpiry(expiry)
+  if (seconds <= 60) return 1
+  if (seconds <= 180) return 3
+  if (seconds <= 300) return 5
+  return 15
+}
 
 const PROFILE_KEY = 'cryptoanalys.profile.v1'
 const DEFAULT_PROFILE: ProfileSettings = {
@@ -389,7 +420,9 @@ const computeEightChecks = (candles: Candle[], expiry: string): EightChecksResul
   const lows = candles.map((candle) => candle.low)
   const lastClose = closes.at(-1) ?? 0
   const atr = computeAtr(candles, 14) || lastClose * 0.001
-  const expiryMinutes = Math.max(1, Number.parseInt(expiry, 10) || 3)
+  const expiryInfo = parseExpiry(expiry)
+  const expiryBars = Math.max(1, Math.ceil(expiryInfo.bars))
+  const atrHorizon = Math.sqrt(Math.max(expiryInfo.bars, 1 / 12))
 
   // 1) Trend 1h — slope of last ~60 1m closes vs ATR
   const trendWindow = closes.slice(-60)
@@ -407,9 +440,13 @@ const computeEightChecks = (candles: Candle[], expiry: string): EightChecksResul
   const distToResistance = (resistance - lastClose) / range
   const supportScore = clamp((distToResistance - distToSupport) * 0.9, -1, 1)
 
-  // 3) Move over expiry window — net close change across last expiryMinutes candles
-  const moveStart = closes.at(-(expiryMinutes + 1)) ?? closes[0]
-  const moveScore = clamp((lastClose - moveStart) / (atr * Math.sqrt(expiryMinutes) || 1), -1, 1)
+  // 3) Move over expiry window — for sub-minute use last candle open→close; else N 1m bars
+  const lastCandle = candles.at(-1)
+  const moveStart =
+    expiryInfo.seconds < 60
+      ? (lastCandle?.open ?? closes.at(-2) ?? lastClose)
+      : (closes.at(-(expiryBars + 1)) ?? closes[0])
+  const moveScore = clamp((lastClose - moveStart) / (atr * atrHorizon || 1), -1, 1)
 
   // 4) Market speed — abs velocity of last few candles, signed by direction
   const speedSpan = Math.min(5, closes.length - 1)
@@ -466,7 +503,7 @@ const computeEightChecks = (candles: Candle[], expiry: string): EightChecksResul
       name: 'Move over expiry window',
       lean: leanFromScore(moveScore, 0.1),
       score: moveScore,
-      detail: `last ${expiryMinutes}m move ${(moveScore >= 0 ? '+' : '')}${(moveScore * 100).toFixed(0)} ATR-norm`,
+      detail: `last ${expiryInfo.label} move ${(moveScore >= 0 ? '+' : '')}${(moveScore * 100).toFixed(0)} ATR-norm`,
     },
     {
       name: 'Market speed',
@@ -579,12 +616,13 @@ const evaluateEntryFilters = (candles: Candle[], expiry: string): EntryFilters =
   }
   const chopOk = crosses <= 2
 
-  const higherTfBucket = expiry === '15m' ? 15 : expiry === '5m' ? 5 : 3
+  const higherTfBucket = higherTfBucketForExpiry(expiry)
   const higherTf = makeAggregated(candles, higherTfBucket)
   const higherTrend =
     ((higherTf.at(-1)?.close ?? lastClose) - (higherTf.at(-4)?.close ?? higherTf[0]?.close ?? lastClose)) /
     (lastClose || 1)
-  const microTrend = ((closes.at(-1) ?? 0) - (closes.at(-6) ?? 0)) / (lastClose || 1)
+  const microLook = parseExpiry(expiry).seconds < 60 ? 3 : 6
+  const microTrend = ((closes.at(-1) ?? 0) - (closes.at(-(microLook + 1)) ?? 0)) / (lastClose || 1)
   const mtfHardOk = Math.sign(microTrend || 0) !== 0 && Math.sign(microTrend) === Math.sign(higherTrend)
 
   const failed: string[] = []
@@ -700,12 +738,13 @@ const computeAnalysis = (candles: Candle[], expiry: string): StageResult[] => {
     1,
   )
 
-  const higherTfBucket = expiry === '15m' ? 15 : expiry === '5m' ? 5 : 3
+  const higherTfBucket = higherTfBucketForExpiry(expiry)
   const higherTf = makeAggregated(candles, higherTfBucket)
   const higherTrend =
     ((higherTf.at(-1)?.close ?? lastClose) - (higherTf.at(-4)?.close ?? higherTf[0]?.close ?? lastClose)) /
     (lastClose || 1)
-  const microTrend = ((closes.at(-1) ?? 0) - (closes.at(-6) ?? 0)) / (lastClose || 1)
+  const microLook = parseExpiry(expiry).seconds < 60 ? 3 : 6
+  const microTrend = ((closes.at(-1) ?? 0) - (closes.at(-(microLook + 1)) ?? 0)) / (lastClose || 1)
   // Hard MTF: only confirm when micro and higher TF share direction; otherwise veto-ish soft/fail.
   const mtfAligned = Math.sign(microTrend || 0) !== 0 && Math.sign(microTrend) === Math.sign(higherTrend)
   const mtfBias = mtfAligned
@@ -1007,7 +1046,12 @@ const loadGoldForecasts = (): GoldForecast[] => {
         symbol,
         direction: item.direction === 'PUT' ? 'PUT' : 'CALL',
         expiry: String(item.expiry || '3m'),
-        expiryMinutes: Number(item.expiryMinutes || 3),
+        expirySeconds: Number(
+          item.expirySeconds ??
+            (item.expiry
+              ? parseExpiry(String(item.expiry)).seconds
+              : (Number((item as { expiryMinutes?: number }).expiryMinutes) || 3) * 60),
+        ),
         createdAt: Number(item.createdAt || Date.now()),
         resolveAt: Number(item.resolveAt || Date.now()),
         entryPrice: Number(item.entryPrice || 0),
@@ -1045,7 +1089,7 @@ const findPriceNear = (candles: Candle[], targetTime: number) => {
     }
   }
 
-  // Accept only if within ~2 minutes of the requested resolve time.
+  // Accept within ~2 minutes, or a bit more than the horizon for very short expiries.
   if (bestDistance > 2 * 60_000) {
     return null
   }
@@ -1053,11 +1097,34 @@ const findPriceNear = (candles: Candle[], targetTime: number) => {
   return best.close
 }
 
+const findPriceNearForExpiry = (candles: Candle[], targetTime: number, expirySeconds: number) => {
+  const price = findPriceNear(candles, targetTime)
+  if (price != null) {
+    return price
+  }
+  // Sub-minute: still try nearest close if within one 1m bar of resolve.
+  if (expirySeconds < 60 && candles.length) {
+    let best = candles[0]
+    let bestDistance = Math.abs(best.closeTime - targetTime)
+    for (const candle of candles) {
+      const distance = Math.abs(candle.closeTime - targetTime)
+      if (distance < bestDistance) {
+        best = candle
+        bestDistance = distance
+      }
+    }
+    if (bestDistance <= 60_000) {
+      return best.close
+    }
+  }
+  return null
+}
+
 const scoreForecast = (
   forecast: GoldForecast,
   candles: Candle[],
 ): Pick<GoldForecast, 'outcome' | 'exitPrice' | 'evaluatedAt' | 'note'> => {
-  const exitPrice = findPriceNear(candles, forecast.resolveAt)
+  const exitPrice = findPriceNearForExpiry(candles, forecast.resolveAt, forecast.expirySeconds)
   if (exitPrice == null) {
     return {
       outcome: 'skip',
@@ -1215,9 +1282,9 @@ const buildSignal = (
     direction === 'CALL' ? 'HIGHER' : direction === 'PUT' ? 'LOWER' : null
 
   const now = Date.now()
-  const expiryMinutes = Number.parseInt(expiry, 10)
+  const expiryInfo = parseExpiry(expiry)
   const signalAt = now + profile.extraDelaySec * 1000
-  const resolveAt = signalAt + expiryMinutes * 60_000
+  const resolveAt = signalAt + expiryInfo.seconds * 1000
   const latest = candles.at(-1)
   const previous = candles.at(-2)
   const lastUpdate = latest?.closeTime ?? now
@@ -1234,7 +1301,7 @@ const buildSignal = (
     binaryLabel,
     agreement,
     signalTime: `${formatInTimezone(signalAt, profile.timezone)} (+${profile.extraDelaySec}s delay)`,
-    entryWindow: `${entryWindowSec} sec (${expiryMinutes}m expiry)`,
+    entryWindow: `${entryWindowSec}s remaining · expiry ${expiryInfo.label}`,
     source,
     sourceDetail,
     lastUpdateLabel: `${formatClock(lastUpdate)} last closed candle`,
@@ -1247,7 +1314,8 @@ const buildSignal = (
     stages,
     checks,
     createdAt: signalAt,
-    expiryMinutes,
+    expirySeconds: expiryInfo.seconds,
+    expiryLabel: expiryInfo.label,
     entryPrice: price,
   }
 }
@@ -1389,7 +1457,7 @@ function App() {
     }
 
     const createdAt = nextSignal.createdAt
-    const resolveAt = createdAt + nextSignal.expiryMinutes * 60_000
+    const resolveAt = createdAt + nextSignal.expirySeconds * 1000
     const evalMode =
       instrument.symbol === 'XAUUSD_OTC'
         ? 'otc-unscored'
@@ -1404,7 +1472,7 @@ function App() {
       symbol: instrument.symbol,
       direction: nextSignal.direction,
       expiry: expiryValue,
-      expiryMinutes: nextSignal.expiryMinutes,
+      expirySeconds: nextSignal.expirySeconds,
       createdAt,
       resolveAt,
       entryPrice: nextSignal.entryPrice,
@@ -1651,7 +1719,8 @@ function App() {
             })),
             checks: emptyEightChecks(),
             createdAt: Date.now(),
-            expiryMinutes: Number.parseInt(expiry, 10),
+            expirySeconds: parseExpiry(expiry).seconds,
+            expiryLabel: parseExpiry(expiry).label,
             entryPrice: 0,
           })
           setError(sourceDetail)
@@ -2186,8 +2255,8 @@ function App() {
           {t.showHL}
         </label>
         <p className="monitorMeta">
-          Signal time uses timezone + extra delay. Expiry window matches gold pass-rate resolve horizon (delay + expiry minutes).
-          CALL = HIGHER / LONG, PUT = LOWER / SHORT.
+          Signal time uses timezone + extra delay. Expiry window matches gold pass-rate resolve horizon (delay + expiry seconds, including 5s/15s).
+          CALL = HIGHER / LONG, PUT = LOWER / SHORT. 5s/15s available for all instruments including FX.
         </p>
         <div className="gallery">
           <img src={signalImage} alt="Signal layout reference" />
